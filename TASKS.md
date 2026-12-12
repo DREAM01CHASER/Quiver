@@ -1,0 +1,58 @@
+# TASKS.md — Core Temp
+
+Rules: one task at a time, in order. After each task: test it, tick the box, commit and push.
+Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17 Dec, 10:15 AM IST — never rely on it.
+
+## Phase 0 — Setup (by the builder, Sat night / Sun morning)
+- [ ] Join the hackathon on Devpost (Meltdown Hacks page → "Join hackathon")
+- [ ] Create a public GitHub repo named `core-temp` and push the starter files (README.md has the steps)
+- [ ] Create a Cloudflare Pages project connected to the repo and confirm a URL like `core-temp.pages.dev` loads (README.md has the steps)
+
+## Phase 1 — Playable core (target: Sun 13 Dec) — use MASTER_PROMPT.md, Prompt 1
+- [x] 1.1 generator.js: seeded PRNG, card generation, brute-force solver, `generatePuzzle`, `applyCard`, `puzzleNumber`, `dateKeyFromDate`, exports for browser and Node
+- [x] 1.2 `node check-generator.js` passes (400 days, deterministic, all solvable)
+- [x] 1.3 index.html + style.css: header, start/target line, thermometer, current temperature, move log, 5 cards, Undo/Reset buttons (dark reactor theme)
+- [x] 1.4 app.js: game state, tapping cards, meltdown rule, non-whole division rule, undo, reset, win detection
+- [x] 1.5 Result modal with stars, cards vs par, meltdown count, best-path reveal
+- [x] 1.6 Check it by hand (automated jsdom play-through; still needs a real phone check — see Handoff notes) on a phone-sized screen (360px) and desktop; no console errors
+- [ ] 1.7 Commit and push (blocked: this folder is not a git repo yet and has no remote); confirm the Cloudflare URL shows the game
+
+## Phase 2 — Daily loop (target: Mon 14 Dec) — MASTER_PROMPT.md, Prompt 2
+- [x] 2.1 Save results (done early: win writes results/stats/streak, try/catch), stats and streak in localStorage (with try/catch fallback)
+- [x] 2.2 Share button (done early: spec section 3 format verified) (clipboard + `navigator.share` if available) with the exact format in SPEC.md section 3
+- [x] 2.3 Countdown (done early) to the next puzzle in the result modal
+- [x] 2.4 How-to-play modal (done early) (shown on first visit; ❓ button reopens it)
+- [x] 2.5 Stats modal (done early)
+- [x] 2.6 Archive modal (done early) (play past days; does not affect streak)
+- [ ] 2.7 Push, test on the live URL, then **SUBMIT A BASIC VERSION ON DEVPOST** (see DEVPOST_DRAFT.md). You can edit the submission afterwards.
+
+## Phase 3 — Polish (target: Tue 15 Dec) — MASTER_PROMPT.md, Prompt 3
+- [x] 3.1 Resume in-progress moves after refresh
+- [x] 3.2 Hint button (one hint per puzzle, marked 💡 in the share text)
+- [x] 3.3 Keyboard shortcuts (1–5, Backspace/Z, R)
+- [x] 3.4 Animations: meltdown flash and shake, win pulse, confetti (respect reduced motion)
+- [x] 3.5 Accessibility pass: focus outlines, aria-labels, Esc closes modals
+- [x] 3.6 Weekday difficulty (optional)
+- [ ] 3.7 One person who has never seen the game plays it; fix whatever confused them
+- [ ] 3.8 Take screenshots (start of puzzle, a meltdown, the win screen, the archive)
+
+## Phase 4 — Submit (target: Wed 16 Dec) — MASTER_PROMPT.md, Prompt 4
+- [ ] 4.1 Final bug fixes only (no new features)
+- [ ] 4.2 Open the live URL in a private window on a phone and play a full puzzle
+- [ ] 4.3 Record a 60–90 second demo video (script in DEVPOST_DRAFT.md)
+- [ ] 4.4 Finish the Devpost write-up, add the links, screenshots and video
+- [ ] 4.5 Press SUBMIT on Devpost and check the project shows as "Submitted" (not draft)
+
+## Handoff notes (newest first — each AI tool adds 2–3 lines here at the end of a session)
+- 2026-12-13 (Superbrain): Phase 1, Phase 2 and the Phase 3 items marked above are built. Files: generator.js, index.html, style.css, app.js (state, rules, render, win), views.js (modals, share, stats, archive, countdown).
+- Verified: `node check-generator.js` passes (400 days, 400 unique puzzles, par 3 and 4 only). A jsdom play-through of the real page passes 30 checks with no console errors: win, share format, meltdown, undo/reset, resume after refresh, stats/streak, archive, storage blocked.
+- Next: push to GitHub + Cloudflare (nothing is committed — there is no git repo here), hand-test on a real 360px phone, then 3.7–3.8 and Phase 4.
+
+## Known issues
+- Not committed or deployed yet: this folder has no git repo, so 1.7 and 2.7 are not done.
+- app.js is 506 lines (the limit is "about 500"); put the next feature in views.js.
+
+## Ideas (do NOT build unless all phases are done)
+- Shareable "challenge a friend" link with a custom puzzle
+- Hard mode with a narrower safe range
+- Colour-blind palette toggle

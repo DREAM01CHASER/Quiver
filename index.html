@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="description" content="Core Temp — a daily number puzzle. Reach the target temperature with the day's 5 cards without a meltdown.">
+<meta property="og:title" content="Core Temp ⚡">
+<meta property="og:description" content="A daily number puzzle. Reach the target temperature with the day's 5 cards without a meltdown.">
+<title>Core Temp ⚡</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="header">
+    <h1 class="logo">CORE TEMP <span class="puzzle-no" id="puzzleNo">#1</span></h1>
+    <div class="header-buttons">
+      <button class="icon-btn" id="helpBtn" aria-label="How to play">❓</button>
+      <button class="icon-btn" id="statsBtn" aria-label="Stats">📊</button>
+      <button class="icon-btn" id="archiveBtn" aria-label="Archive">📅</button>
+    </div>
+  </header>
+
+  <main class="panel play-area" id="playArea">
+    <div class="start-target">
+      <div class="st-item">
+        <span class="st-label">START</span>
+        <span class="st-value" id="startValue">14</span>
+      </div>
+      <div class="st-arrow" aria-hidden="true">→</div>
+      <div class="st-item">
+        <span class="st-label">TARGET</span>
+        <span class="st-value target" id="targetValue">96</span>
+      </div>
+    </div>
+
+    <div class="thermo" id="thermo" role="img" aria-label="Temperature gauge from 0 to 200">
+      <div class="thermo-track">
+        <div class="thermo-target" id="targetMarker"></div>
+        <div class="thermo-marker" id="currentMarker"></div>
+      </div>
+      <div class="thermo-scale">
+        <span>0</span><span>50</span><span>100</span><span>150</span><span>200</span>
+      </div>
+    </div>
+
+    <div class="temp-block">
+      <div class="temp" id="tempValue">14</div>
+      <div class="temp-label">REACTOR TEMPERATURE</div>
+    </div>
+
+    <div class="move-log" id="moveLog" aria-live="polite"></div>
+
+    <div class="cards" id="cards" role="group" aria-label="Control cards"></div>
+
+    <div class="controls">
+      <button class="btn" id="undoBtn">↶ Undo</button>
+      <button class="btn" id="resetBtn">⟲ Reset</button>
+      <button class="btn hint" id="hintBtn">💡 Hint</button>
+    </div>
+
+    <div class="status" id="status">Cards used: 0</div>
+  </main>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+  <!-- How to play -->
+  <div class="modal-backdrop" id="helpModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <div class="modal-head">
+        <h2 id="helpTitle">How to play</h2>
+        <button class="icon-btn close" data-close aria-label="Close">✕</button>
+      </div>
+      <ol class="help-steps">
+        <li>Start at the <strong>start</strong> temperature and reach the <strong>target</strong> exactly.</li>
+        <li>Use each of the 5 cards (<code>+</code>, <code>−</code>, <code>×</code>, <code>÷</code>) at most once, in any order.</li>
+        <li>Stay between <strong>0 and 200</strong>. Outside that range is a meltdown. Fewer cards is better.</li>
+      </ol>
+      <div class="example">
+        <div class="example-title">Example</div>
+        <div>START 14 → ×3 → 42 → +9 → <span class="target">51 TARGET</span></div>
+      </div>
+      <button class="btn primary full" data-close>Got it</button>
+    </div>
+  </div>
+
+  <!-- Stats -->
+  <div class="modal-backdrop" id="statsModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="statsTitle">
+      <div class="modal-head">
+        <h2 id="statsTitle">Stats</h2>
+        <button class="icon-btn close" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="stats-grid" id="statsGrid"></div>
+      <div class="bar-chart" id="barChart"></div>
+    </div>
+  </div>
+
+  <!-- Archive -->
+  <div class="modal-backdrop" id="archiveModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="archiveTitle">
+      <div class="modal-head">
+        <h2 id="archiveTitle">Archive</h2>
+        <button class="icon-btn close" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="archive-list" id="archiveList"></div>
+    </div>
+  </div>
+
+  <!-- Result -->
+  <div class="modal-backdrop" id="resultModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+      <div class="modal-head">
+        <h2 id="resultTitle">Solved!</h2>
+        <button class="icon-btn close" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="result-stars" id="resultStars">⚡⚡⚡</div>
+      <div class="result-label" id="resultLabel">Perfect</div>
+      <div class="result-line" id="resultLine">3 cards (par 3) · 💥0</div>
+      <div class="result-streak" id="resultStreak">🔥 Streak: 1</div>
+      <div class="best-path" id="bestPath"></div>
+      <div class="countdown" id="countdown">Next puzzle in --:--:--</div>
+      <div class="result-buttons">
+        <button class="btn primary" id="shareBtn">Share</button>
+        <button class="btn" id="archivePlayBtn">Play the archive</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New puzzle toast button -->
+  <div class="new-puzzle" id="newPuzzleBar" hidden>
+    <button class="btn primary" id="newPuzzleBtn">New puzzle available! Play it</button>
+  </div>
+
+<script src="generator.js"></script>
+<script src="app.js"></script>
+<script src="views.js"></script>
+</body>
+</html>
