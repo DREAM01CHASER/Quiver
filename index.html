@@ -12,16 +12,30 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div class="bg-grid" aria-hidden="true"></div>
+<div class="bg-glow" aria-hidden="true"></div>
+<div class="bg-particles" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
 <div class="app" id="app">
 
   <header class="header">
     <h1 class="logo">CORE TEMP <span class="puzzle-no" id="puzzleNo">#1</span></h1>
     <div class="header-buttons">
-      <button class="icon-btn" id="helpBtn" aria-label="How to play">❓</button>
-      <button class="icon-btn" id="statsBtn" aria-label="Stats">📊</button>
-      <button class="icon-btn" id="archiveBtn" aria-label="Archive">📅</button>
+      <button class="icon-btn" id="helpBtn" aria-label="How to play">
+        <span class="ico" aria-hidden="true">❓</span><span class="ico-label">Help</span>
+      </button>
+      <button class="icon-btn" id="statsBtn" aria-label="Stats">
+        <span class="ico" aria-hidden="true">📊</span><span class="ico-label">Stats</span>
+      </button>
+      <button class="icon-btn" id="archiveBtn" aria-label="Archive">
+        <span class="ico" aria-hidden="true">📅</span><span class="ico-label">Archive</span>
+      </button>
     </div>
   </header>
+
+  <div class="level-bar" id="levelBar" role="group" aria-label="Difficulty">
+    <button class="level-pill" id="level-easy" type="button" aria-pressed="true">Easy</button>
+    <button class="level-pill" id="level-normal" type="button" aria-pressed="false">Normal</button>
+  </div>
 
   <main class="panel play-area" id="playArea">
     <div class="start-target">
@@ -38,22 +52,29 @@
 
     <div class="thermo" id="thermo" role="img" aria-label="Temperature gauge from 0 to 200">
       <div class="thermo-track">
+        <div class="thermo-fill" id="thermoFill"></div>
         <div class="thermo-target" id="targetMarker"></div>
-        <div class="thermo-marker" id="currentMarker"></div>
+        <div class="thermo-marker" id="currentMarker"><span class="bubble"></span></div>
+        <div class="thermo-crack" aria-hidden="true"></div>
       </div>
       <div class="thermo-scale">
-        <span>0</span><span>50</span><span>100</span><span>150</span><span>200</span>
+        <span id="scaleMin">0</span><span id="scaleMid">100</span><span id="scaleMax">200</span>
       </div>
     </div>
 
     <div class="temp-block">
       <div class="temp" id="tempValue">14</div>
       <div class="temp-label">REACTOR TEMPERATURE</div>
+      <div class="almost" id="almostThere" hidden>🔥 Almost there!</div>
     </div>
 
     <div class="move-log" id="moveLog" aria-live="polite"></div>
 
     <div class="cards" id="cards" role="group" aria-label="Control cards"></div>
+
+    <div class="tutorial-bar" id="tutorialBar" hidden>
+      <span class="tutorial-bubble" id="tutorialBubble">Tap +3 first</span>
+    </div>
 
     <div class="controls">
       <button class="btn" id="undoBtn">↶ Undo</button>
@@ -93,6 +114,10 @@
         <h2 id="statsTitle">Stats</h2>
         <button class="icon-btn close" data-close aria-label="Close">✕</button>
       </div>
+      <div class="stats-tabs" role="tablist" aria-label="Level">
+        <button class="stats-tab on" id="statsTab-easy" role="tab" aria-selected="true" type="button">Easy</button>
+        <button class="stats-tab" id="statsTab-normal" role="tab" aria-selected="false" type="button">Normal</button>
+      </div>
       <div class="stats-grid" id="statsGrid"></div>
       <div class="bar-chart" id="barChart"></div>
     </div>
@@ -126,6 +151,20 @@
         <button class="btn primary" id="shareBtn">Share</button>
         <button class="btn" id="archivePlayBtn">Play the archive</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Tutorial finished -->
+  <div class="modal-backdrop" id="tutorialModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
+      <div class="modal-head">
+        <h2 id="tutorialTitle">You're ready! 🎉</h2>
+      </div>
+      <p class="tutorial-done">That was the whole game: use each card at most once and land exactly on the target.</p>
+      <div class="result-buttons">
+        <button class="btn primary" id="startDailyBtn" type="button">Play today's puzzle</button>
+      </div>
+      <button class="btn full" id="tryNormalBtn" type="button">Try Normal instead</button>
     </div>
   </div>
 

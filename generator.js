@@ -43,9 +43,20 @@
     };
   }
 
-  function makeRng(dateKey) {
-    const seed = xmur3('coretemp-' + dateKey)();
+  function makeRng(dateKey, level) {
+    const seed = xmur3('coretemp-' + level + '-' + dateKey)();
     return mulberry32(seed);
+  }
+
+  function normLevel(level) {
+    return level === 'normal' ? 'normal' : 'easy';
+  }
+
+  // Each level has its own safe range and card count.
+  function levelRules(level) {
+    return level === 'normal'
+      ? { min: MIN_TEMP, max: MAX_TEMP, cardCount: 5 }
+      : { min: 0, max: 100, cardCount: 4 };
   }
 
   function randInt(rng, lo, hi) {
@@ -111,6 +122,8 @@
   // Brute force over every ordered subset (325 sequences). Returns { par, solution, solutionCount }.
   function solve(puzzle) {
     const cards = puzzle.cards;
+    const lo = puzzle.min === undefined ? MIN_TEMP : puzzle.min;
+    const hi = puzzle.max === undefined ? MAX_TEMP : puzzle.max;
     const byKey = {};
     let best = Infinity;
 
@@ -124,7 +137,7 @@
       if (len >= cards.length) return;
       for (let i = 0; i < cards.length; i++) {
         if (used & (1 << i)) continue;
-        const r = applyCard(v, cards[i], MIN_TEMP, MAX_TEMP);
+        const r = applyCard(v, cards[i], lo, hi);
         if (r === null) continue;
         path.push(i);
         dfs(r, used | (1 << i), len + 1, path);
@@ -158,25 +171,24 @@
     return [3, 4]; // Wed, Thu, Fri
   }
 
-  function buildCards(rng) {
-    // Guarantee one of each op, then add a fifth random op.
-    const ops = OPS.slice();
-    ops.push(pick(rng, OPS));
+  // Easy: exactly two +, one −, one × (no ÷). Normal: one of each op plus a fifth random op.
+  function buildCards(rng, level) {
+    const ops = level === 'normal' ? OPS.concat([pick(rng, OPS)]) : ['+', '+', '-', '×'];
     const cards = [];
     const seen = {};
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i];
       const range = cardValueRange(op);
-      let n;
-      // × 4 and ÷ 4 are rare, so most rolls land on 2 or 3.
-      if (op === '×' || op === '÷') n = rng() < 0.12 ? 4 : pick(rng, [2, 3]);
-      else n = randInt(rng, range[0], range[1]);
+      // × 4 and ÷ 4 are rare, so most rolls land on 2 or 3. Easy only uses ×2 or ×3.
+      function rollN() {
+        if (level === 'easy' && op === '×') return pick(rng, [2, 3]);
+        if (op === '×' || op === '÷') return rng() < 0.12 ? 4 : pick(rng, [2, 3]);
+        return randInt(rng, range[0], range[1]);
+      }
+      let n = rollN();
       // Unique labels
       let guard = 0;
-      while (seen[makeCard(op, n).label] && guard++ < 50) {
-        if (op === '×' || op === '÷') n = rng() < 0.12 ? 4 : pick(rng, [2, 3]);
-        else n = randInt(rng, range[0], range[1]);
-      }
+      while (seen[makeCard(op, n).label] && guard++ < 50) n = rollN();
       const card = makeCard(op, n);
       seen[card.label] = true;
       cards.push(card);
@@ -191,31 +203,51 @@
     return cards;
   }
 
-  function tryBuild(rng, lengths) {
-    const start = randInt(rng, 5, 30);
-    const cards = buildCards(rng);
-    const L = pick(rng, lengths);
+  // Rules per level. Par, card values and start/target ranges all live here.
+  const LEVELS = {
+    easy: { cardCount: 4, startRange: [2, 12], targetRange: [10, 60], pars: [2, 3], lengths: [2, 3], maxSolutions: 4 },
+    normal: { cardCount: 5, startRange: [5, 30], targetRange: [10, 120], pars: [3, 5], lengths: [3, 4], maxSolutions: 8 }
+  };
 
-    // Walk a random path of L different cards.
-    const order = [0, 1, 2, 3, 4];
+  function shuffleOrder(rng, count) {
+    const order = [];
+    for (let i = 0; i < count; i++) order.push(i);
     for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
       const t = order[i];
       order[i] = order[j];
       order[j] = t;
     }
+    return order;
+  }
+
+  function walk(start, cards, order, count, lo, hi) {
     let v = start;
-    for (let k = 0; k < L; k++) {
-      v = applyCard(v, cards[order[k]], MIN_TEMP, MAX_TEMP);
+    for (let k = 0; k < count; k++) {
+      v = applyCard(v, cards[order[k]], lo, hi);
       if (v === null) return null;
     }
-    const target = v;
-    if (target < 10 || target > 150 || target === start) return null;
+    return v;
+  }
 
-    const puzzle = { start: start, target: target, cards: cards };
-    const result = solve(puzzle);
-    if (result.par < 3 || result.par > 5) return null;
-    if (result.solutionCount < 1 || result.solutionCount > 8) return null;
+  function tryBuild(rng, level, rules) {
+    const cfg = LEVELS[level];
+    const start = randInt(rng, cfg.startRange[0], cfg.startRange[1]);
+    const cards = buildCards(rng, level);
+    const L = pick(rng, cfg.lengths);
+    const target = walk(start, cards, shuffleOrder(rng, cards.length), L, rules.min, rules.max);
+    if (target === null) return null;
+    if (target < cfg.targetRange[0] || target > cfg.targetRange[1] || target === start) return null;
+
+    const result = solve({ start: start, target: target, cards: cards, min: rules.min, max: rules.max });
+    // par >= 2 also guarantees the puzzle can never be solved with a single card.
+    if (result.par < cfg.pars[0] || result.par > cfg.pars[1]) return null;
+    if (result.solutionCount < 1 || result.solutionCount > cfg.maxSolutions) return null;
+    // Easy: about 1 day in 4 has par 3. Which days is decided by the seed, not the card luck.
+    if (level === 'easy') {
+      const wantPar = rng() < 0.32 ? 3 : 2;
+      if (result.par !== wantPar) return null;
+    }
 
     return {
       start: start,
@@ -227,75 +259,70 @@
     };
   }
 
-  function generatePuzzle(dateKey) {
-    const rng = makeRng(dateKey);
-    const lengths = allowedLengths(dateKey);
+  function generatePuzzle(dateKey, level) {
+    const lvl = normLevel(level);
+    const rules = levelRules(lvl);
+    const rng = makeRng(dateKey, lvl);
     let best = null;
 
     for (let attempt = 0; attempt < 500; attempt++) {
-      const candidate = tryBuild(rng, lengths);
-      if (candidate) return finish(candidate, dateKey);
+      const candidate = tryBuild(rng, lvl, rules);
+      if (candidate) return finish(candidate, dateKey, lvl, rules);
     }
 
     // Fallback: relax the quality rules and accept the best candidate with par >= 2.
     for (let attempt = 0; attempt < 2000; attempt++) {
-      const c = relaxedBuild(rng, lengths);
+      const c = relaxedBuild(rng, lvl, rules);
       if (c && (!best || c.par < best.par)) best = c;
-      if (best && best.par === 3) break;
+      if (best && best.par === LEVELS[lvl].pars[0]) break;
     }
-    if (!best) best = emergencyPuzzle();
+    if (!best) best = emergencyPuzzle(lvl, rules);
     if (typeof console !== 'undefined' && console.warn) {
-      console.warn('Core Temp: generator fell back to a relaxed puzzle for ' + dateKey);
+      console.warn('Core Temp: generator fell back to a relaxed ' + lvl + ' puzzle for ' + dateKey);
     }
-    return finish(best, dateKey);
+    return finish(best, dateKey, lvl, rules);
   }
 
-  function relaxedBuild(rng, lengths) {
-    const start = randInt(rng, 5, 30);
-    const cards = buildCards(rng);
-    const L = pick(rng, lengths);
-    let v = start;
-    const used = {};
-    for (let k = 0; k < L; k++) {
-      const free = [0, 1, 2, 3, 4].filter(function (i) { return !used[i]; });
-      const idx = pick(rng, free);
-      const r = applyCard(v, cards[idx], MIN_TEMP, MAX_TEMP);
-      if (r === null) return null;
-      used[idx] = true;
-      v = r;
-    }
-    if (v === start) return null;
-    const result = solve({ start: start, target: v, cards: cards });
+  function relaxedBuild(rng, level, rules) {
+    const cfg = LEVELS[level];
+    const start = randInt(rng, cfg.startRange[0], cfg.startRange[1]);
+    const cards = buildCards(rng, level);
+    const target = walk(start, cards, shuffleOrder(rng, cards.length), pick(rng, cfg.lengths), rules.min, rules.max);
+    if (target === null || target === start) return null;
+    const result = solve({ start: start, target: target, cards: cards, min: rules.min, max: rules.max });
     if (result.par < 2) return null;
-    return {
-      start: start, target: v, cards: cards,
-      par: result.par, solution: result.solution, solutionCount: result.solutionCount
-    };
-  }
-
-  function emergencyPuzzle() {
-    const cards = [makeCard('+', 10), makeCard('-', 5), makeCard('×', 3), makeCard('÷', 2), makeCard('+', 7)];
-    const start = 10;
-    const target = 45;
-    const result = solve({ start: start, target: target, cards: cards });
     return {
       start: start, target: target, cards: cards,
       par: result.par, solution: result.solution, solutionCount: result.solutionCount
     };
   }
 
-  function finish(p, dateKey) {
+  function emergencyPuzzle(level, rules) {
+    const cards = level === 'normal'
+      ? [makeCard('+', 10), makeCard('-', 5), makeCard('×', 3), makeCard('÷', 2), makeCard('+', 7)]
+      : [makeCard('+', 4), makeCard('+', 9), makeCard('-', 3), makeCard('×', 3)];
+    const start = level === 'normal' ? 10 : 6;
+    const target = level === 'normal' ? 45 : 30;
+    const result = solve({ start: start, target: target, cards: cards, min: rules.min, max: rules.max });
+    return {
+      start: start, target: target, cards: cards,
+      par: result.par, solution: result.solution, solutionCount: result.solutionCount
+    };
+  }
+
+  function finish(p, dateKey, level, rules) {
     return {
       number: puzzleNumber(dateKey),
       dateKey: dateKey,
+      level: level,
       start: p.start,
       target: p.target,
       cards: p.cards,
       par: p.par,
       solution: p.solution,
       solutionCount: p.solutionCount,
-      min: MIN_TEMP,
-      max: MAX_TEMP
+      min: rules.min,
+      max: rules.max
     };
   }
 
@@ -303,6 +330,7 @@
     MIN_TEMP: MIN_TEMP,
     MAX_TEMP: MAX_TEMP,
     EPOCH: EPOCH,
+    LEVELS: ['easy', 'normal'],
     generatePuzzle: generatePuzzle,
     applyCard: applyCard,
     puzzleNumber: puzzleNumber,
