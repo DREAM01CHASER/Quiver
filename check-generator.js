@@ -1,176 +1,337 @@
-// Run with:  node check-generator.js
-// Checks that Core Temp puzzles are deterministic, valid and solvable for 400 days on BOTH levels.
-// This file does its own independent solving so it can catch mistakes in generator.js.
+/* QUIVER — check-generator.js
+ * Independent verifier for the puzzle generator. Run: node check-generator.js
+ * Everything here is written from scratch: it only borrows generatePuzzle().
+ */
+'use strict';
 
-const { generatePuzzle, puzzleNumber } = require('./generator.js');
+const QG = require('./generator.js');
+const generatePuzzle = QG.generatePuzzle;
 
-const MAX = 200;
+const EPOCH_MS = Date.UTC(2026, 11, 13);
+const DAY_MS = 86400000;
 const DAYS = 400;
-const FIRST_DAY = Date.UTC(2026, 11, 10); // 2026-12-10 = puzzle #1
 
-// Rules each level must satisfy (mirrors SPEC.md section 4).
-const RULES = {
-  easy: { cards: 4, min: 0, max: 100, startMin: 2, startMax: 12, targetMin: 10, targetMax: 60, pars: [2, 3], maxSolutions: 4, allowDiv: false },
-  normal: { cards: 5, min: 0, max: 200, startMin: 5, startMax: 30, targetMin: 10, targetMax: 120, pars: [3, 5], maxSolutions: 8, allowDiv: true }
+const CFG = {
+  easy: { rows: 5, cols: 5, minArrows: 5, maxArrows: 8, maxLen: 2, iceMin: 0, iceMax: 0, minDepth: 2 },
+  medium: { rows: 7, cols: 7, minArrows: 12, maxArrows: 18, maxLen: 3, iceMin: 2, iceMax: 3, minDepth: 4 },
+  hard: { rows: 9, cols: 9, minArrows: 22, maxArrows: 32, maxLen: 3, iceMin: 4, iceMax: 6, minDepth: 6 }
 };
+const LEVELS = ['easy', 'medium', 'hard'];
 
-function dateKey(offsetDays) {
-  return new Date(FIRST_DAY + offsetDays * 86400000).toISOString().slice(0, 10);
+const DELTA = { U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1] };
+
+/* ------------------------------ helpers ------------------------------ */
+
+function pad2(n) {
+  return n < 10 ? '0' + n : '' + n;
 }
 
-// One step, written independently from generator.js. Returns null if unsafe.
-function step(v, card, lo, hi) {
-  let r;
-  if (card.op === '+') r = v + card.n;
-  else if (card.op === '-') r = v - card.n;
-  else if (card.op === '×') r = v * card.n;
-  else if (card.op === '÷') {
-    if (v % card.n !== 0) return null;
-    r = v / card.n;
-  } else return null;
-  return Number.isInteger(r) && r >= lo && r <= hi ? r : null;
+// Day N of the archive -> "YYYY-MM-DD", built from UTC so DST cannot shift it.
+function dateKeyForDay(day) {
+  const d = new Date(EPOCH_MS + day * DAY_MS);
+  return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
 }
 
-// Shortest number of cards that reaches the target (Infinity if impossible).
-function bestPar(p, lo, hi) {
-  let best = Infinity;
-  function dfs(v, used, len) {
-    if (len > 0 && v === p.target) best = Math.min(best, len);
-    for (let i = 0; i < p.cards.length; i++) {
-      if (used & (1 << i)) continue;
-      const r = step(v, p.cards[i], lo, hi);
-      if (r !== null) dfs(r, used | (1 << i), len + 1);
-    }
+function arrowCells(a) {
+  const d = DELTA[a.dir];
+  const out = [];
+  for (let i = 0; i < a.len; i++) out.push([a.r + d[0] * i, a.c + d[1] * i]);
+  return out;
+}
+
+function pathCells(a, rows, cols) {
+  const d = DELTA[a.dir];
+  const hr = a.r + d[0] * (a.len - 1);
+  const hc = a.c + d[1] * (a.len - 1);
+  const out = [];
+  let r = hr + d[0];
+  let c = hc + d[1];
+  while (r >= 0 && r < rows && c >= 0 && c < cols) {
+    out.push([r, c]);
+    r += d[0];
+    c += d[1];
   }
-  dfs(p.start, 0, 0);
-  return best;
+  return out;
 }
 
-// Number of distinct shortest sequences (only used to check the single-card rule).
-function hasSingleCardWin(p, lo, hi) {
-  return p.cards.some((c) => step(p.start, c, lo, hi) === p.target);
+function keyOf(r, c) {
+  return r + ':' + c;
 }
 
-const errors = [];
-function fail(key, msg) {
-  errors.push(key + ': ' + msg);
-}
+// Play the puzzle out with plain "tap any arrow that has a clear path".
+function simulate(arrows, rows, cols) {
+  const alive = new Set(arrows.map((a) => a.id));
+  let taps = 0;
+  let guard = 0;
 
-function checkLevel(level) {
-  const R = RULES[level];
-  const signatures = new Set();
-  const other = new Set();
-  const parTotals = {};
-  let fellBack = 0;
-
-  for (let i = 0; i < DAYS; i++) {
-    const key = level + ' ' + dateKey(i);
-    const p = generatePuzzle(dateKey(i), level);
-    const again = generatePuzzle(dateKey(i), level);
-    if (p.level !== level) fail(key, 'level field is ' + p.level);
-    if (p.dateKey !== dateKey(i)) fail(key, 'wrong dateKey ' + p.dateKey);
-
-    if (JSON.stringify(p) !== JSON.stringify(again)) fail(key, 'not deterministic (two calls differ)');
-    if (p.number !== i + 1) fail(key, 'wrong puzzle number ' + p.number);
-    if (!Array.isArray(p.cards) || p.cards.length !== R.cards) {
-      fail(key, 'needs exactly ' + R.cards + ' cards');
-      continue;
+  while (alive.size > 0) {
+    const occ = new Map();
+    for (const a of arrows) {
+      if (!alive.has(a.id)) continue;
+      for (const [r, c] of arrowCells(a)) occ.set(keyOf(r, c), a.id);
     }
-    if (p.min !== R.min || p.max !== R.max) fail(key, 'safe range is ' + p.min + '-' + p.max + ', expected ' + R.min + '-' + R.max);
 
-    const labels = new Set(p.cards.map((c) => c.label));
-    if (labels.size !== p.cards.length) fail(key, 'duplicate card labels');
-
-    const counts = { '+': 0, '-': 0, '×': 0, '÷': 0 };
-    for (const c of p.cards) {
-      if (!['+', '-', '×', '÷'].includes(c.op) || !Number.isInteger(c.n) || c.n < 2) {
-        fail(key, 'bad card ' + JSON.stringify(c));
-      } else {
-        counts[c.op] += 1;
+    let pick = null;
+    for (const a of arrows) {
+      if (!alive.has(a.id)) continue;
+      let clear = true;
+      for (const [r, c] of pathCells(a, rows, cols)) {
+        if (occ.has(keyOf(r, c))) {
+          clear = false;
+          break;
+        }
       }
-      if (!labelCorrect(c)) fail(key, 'card label does not match op/n: ' + JSON.stringify(c));
-      if (!R.allowDiv && c.op === '÷') fail(key, 'easy puzzles must not have a ÷ card');
-      if (level === 'easy' && c.op === '×' && c.n !== 2 && c.n !== 3) fail(key, 'easy × card must be 2 or 3, got ' + c.label);
-    }
-    if (level === 'easy') {
-      if (counts['+'] !== 2 || counts['-'] < 1 || counts['×'] !== 1) fail(key, 'easy card mix must be ++−×, got ' + JSON.stringify(counts));
-    } else if (!counts['+'] || !counts['-'] || !counts['×'] || !counts['÷']) {
-      fail(key, 'normal needs one +, −, × and ÷ card');
+      if (clear) {
+        pick = a;
+        break;
+      }
     }
 
-    if (!Number.isInteger(p.start) || p.start < R.startMin || p.start > R.startMax) fail(key, 'start out of range: ' + p.start);
-    if (!Number.isInteger(p.target) || p.target < R.targetMin || p.target > R.targetMax) fail(key, 'target out of range: ' + p.target);
-    if (p.target === p.start) fail(key, 'target equals start');
-
-    // The stored solution must really work.
-    let v = p.start;
-    const used = new Set();
-    for (const idx of p.solution || []) {
-      if (used.has(idx) || idx < 0 || idx >= R.cards) { fail(key, 'bad solution index'); v = null; break; }
-      used.add(idx);
-      v = step(v, p.cards[idx], R.min, R.max);
-      if (v === null) { fail(key, 'solution has an unsafe step'); break; }
-    }
-    if (v !== p.target) fail(key, 'solution does not reach the target');
-    if ((p.solution || []).length !== p.par) fail(key, 'solution length does not equal par');
-
-    // Par must be the true minimum.
-    const truePar = bestPar(p, R.min, R.max);
-    if (truePar !== p.par) fail(key, 'par is ' + p.par + ' but the true minimum is ' + truePar);
-
-    if (p.par < R.pars[0]) fail(key, 'par is below ' + R.pars[0] + ' (too easy): ' + p.par);
-    if (p.par > R.pars[1]) fail(key, 'par is above ' + R.pars[1] + ': ' + p.par);
-    if (hasSingleCardWin(p, R.min, R.max)) fail(key, 'solvable with a single card');
-    if (p.solutionCount < 1 || p.solutionCount > R.maxSolutions) fail(key, 'solutionCount out of range: ' + p.solutionCount);
-
-    parTotals[p.par] = (parTotals[p.par] || 0) + 1;
-    const sig = p.start + '|' + p.target + '|' + p.cards.map((c) => c.label).join(',');
-    if (other.has(sig)) fail(key, 'uses the same puzzle as the other level');
-    signatures.add(sig);
+    if (!pick) return { ok: false, cleared: arrows.length - alive.size, taps: taps };
+    alive.delete(pick.id);
+    taps += pick.ice ? 2 : 1;
+    if (++guard > arrows.length + 1) return { ok: false, cleared: arrows.length - alive.size, taps: taps };
   }
 
-  const otherLevel = level === 'easy' ? 'normal' : 'easy';
-  for (let i = 0; i < DAYS; i++) {
-    const q = generatePuzzle(dateKey(i), otherLevel);
-    other.add(q.start + '|' + q.target + '|' + q.cards.map((c) => c.label).join(','));
+  return { ok: true, cleared: arrows.length, taps: taps };
+}
+
+// Longest dependency chain, computed independently of the generator.
+function measureDepth(arrows, rows, cols) {
+  const occ = new Map();
+  for (const a of arrows) for (const [r, c] of arrowCells(a)) occ.set(keyOf(r, c), a.id);
+
+  const deps = new Map();
+  for (const a of arrows) {
+    const set = new Set();
+    for (const [r, c] of pathCells(a, rows, cols)) {
+      const id = occ.get(keyOf(r, c));
+      if (id !== undefined && id !== a.id) set.add(id);
+    }
+    deps.set(a.id, [...set]);
   }
 
-  const uniqueRatio = signatures.size / DAYS;
-  if (uniqueRatio < 0.95) errors.push(level + ': only ' + Math.round(uniqueRatio * 100) + '% of puzzles are unique (need 95%+)');
+  const memo = new Map();
+  function chain(id) {
+    if (memo.has(id)) return memo.get(id);
+    memo.set(id, 1); // recursion guard; a cycle would fail the simulation anyway
+    let best = 1;
+    for (const next of deps.get(id)) best = Math.max(best, 1 + chain(next));
+    memo.set(id, best);
+    return best;
+  }
 
-  console.log(level + ': days ' + DAYS + ', unique ' + signatures.size + ', par spread ' + JSON.stringify(parTotals));
-  return { parTotals: parTotals, unique: signatures.size, fellBack: fellBack };
+  let depth = 0;
+  for (const a of arrows) depth = Math.max(depth, chain(a.id));
+  return depth;
 }
 
-function labelCorrect(c) {
-  const sign = c.op === '-' ? '−' : c.op;
-  return c.label === sign + c.n;
+/* ------------------------------- checks ------------------------------ */
+
+function checkPuzzle(p, cfg, level, day) {
+  const bad = [];
+  const fail = (msg) => bad.push('day ' + day + ' / ' + level + ': ' + msg);
+
+  const rows = cfg.rows;
+  const cols = cfg.cols;
+
+  if (p.number !== day + 1) fail('puzzle number ' + p.number + ' != ' + (day + 1));
+  if (p.dateKey !== dateKeyForDay(day)) fail('dateKey ' + p.dateKey + ' != ' + dateKeyForDay(day));
+  if (p.level !== level) fail('level ' + p.level);
+  if (!p.shapeName || typeof p.shapeName !== 'string') fail('missing shapeName');
+  if (p.rows !== rows || p.cols !== cols) fail('grid ' + p.cols + 'x' + p.rows + ' != ' + cols + 'x' + rows);
+  if (!Array.isArray(p.mask) || p.mask.length !== rows) fail('mask row count');
+  else {
+    for (let r = 0; r < rows; r++) {
+      if (!Array.isArray(p.mask[r]) || p.mask[r].length !== cols) {
+        fail('mask row ' + r + ' width');
+        break;
+      }
+      for (let c = 0; c < cols; c++) {
+        if (typeof p.mask[r][c] !== 'boolean') {
+          fail('mask cell ' + r + ',' + c + ' is not boolean');
+          break;
+        }
+      }
+    }
+  }
+
+  if (!Array.isArray(p.arrows)) {
+    fail('arrows is not an array');
+    return bad;
+  }
+
+  const n = p.arrows.length;
+  if (n < cfg.minArrows || n > cfg.maxArrows) fail('arrow count ' + n + ' outside ' + cfg.minArrows + '-' + cfg.maxArrows);
+
+  const seen = new Map();
+  const ids = new Set();
+  let ice = 0;
+
+  for (const a of p.arrows) {
+    if (!a || typeof a !== 'object') {
+      fail('arrow is not an object');
+      break;
+    }
+    if (!DELTA[a.dir]) fail('bad direction ' + a.dir);
+    if (!Number.isInteger(a.r) || !Number.isInteger(a.c)) fail('non-integer position');
+    if (!Number.isInteger(a.len) || a.len < 1 || a.len > cfg.maxLen) fail('bad length ' + a.len);
+    if (ids.has(a.id)) fail('duplicate id ' + a.id);
+    ids.add(a.id);
+    if (a.ice === true) ice++;
+    else if (a.ice !== false) fail('ice flag is not boolean');
+
+    if (!DELTA[a.dir] || !Number.isInteger(a.len)) continue;
+    for (const [r, c] of arrowCells(a)) {
+      if (r < 0 || r >= rows || c < 0 || c >= cols) {
+        fail('arrow ' + a.id + ' has a cell outside the grid');
+        continue;
+      }
+      if (!p.mask || !p.mask[r] || !p.mask[r][c]) fail('arrow ' + a.id + ' has a cell outside the shape');
+      const k = keyOf(r, c);
+      if (seen.has(k)) fail('arrows ' + seen.get(k) + ' and ' + a.id + ' overlap at ' + k);
+      else seen.set(k, a.id);
+    }
+  }
+
+  if (ice < cfg.iceMin || ice > cfg.iceMax) fail('ice count ' + ice + ' outside ' + cfg.iceMin + '-' + cfg.iceMax);
+
+  if (p.parTaps !== n + ice) fail('parTaps ' + p.parTaps + ' != ' + (n + ice));
+
+  const depth = measureDepth(p.arrows, rows, cols);
+  if (depth < cfg.minDepth) fail('depth ' + depth + ' < ' + cfg.minDepth);
+  if (p.depth !== depth) fail('reported depth ' + p.depth + ' != measured ' + depth);
+
+  const run = simulate(p.arrows, rows, cols);
+  if (!run.ok) fail('not solvable: only ' + run.cleared + ' of ' + n + ' arrows could leave');
+  else if (run.taps !== p.parTaps) fail('solution needs ' + run.taps + ' taps, par says ' + p.parTaps);
+
+  return bad;
 }
 
-// Puzzle numbering (level does not change the number).
-if (puzzleNumber(dateKey(0)) !== 1) errors.push('puzzleNumber("2026-12-10") should be 1');
-if (puzzleNumber(dateKey(1)) !== 2) errors.push('puzzleNumber("2026-12-11") should be 2');
-
-const results = {};
-for (const level of ['easy', 'normal']) results[level] = checkLevel(level);
-
-// The default level is easy.
-if (JSON.stringify(generatePuzzle(dateKey(3))) !== JSON.stringify(generatePuzzle(dateKey(3), 'easy'))) {
-  errors.push('generatePuzzle(dateKey) without a level should default to easy');
+function signature(p) {
+  return p.arrows.map((a) => a.r + ',' + a.c + a.dir + a.len + (a.ice ? 'i' : '')).join('|');
 }
 
-// ~1 day in 4 of Easy puzzles should have par 3.
-const easyPar3 = results.easy.parTotals[3] || 0;
-const par3Share = easyPar3 / DAYS;
-if (par3Share < 0.15 || par3Share > 0.35) {
-  errors.push('easy par-3 share is ' + Math.round(par3Share * 100) + '% (want roughly 25%)');
-}
-console.log('easy par-3 share: ' + Math.round(par3Share * 100) + '%');
+/* -------------------------------- main ------------------------------- */
 
-if (errors.length) {
-  console.log('\nFAILED with ' + errors.length + ' problem(s). First 10:');
-  errors.slice(0, 10).forEach((e) => console.log(' - ' + e));
-  process.exit(1);
-} else {
-  console.log('\nOK: both levels are deterministic, valid and solvable.');
+// Print every distinct shape the generator produces (debug helper).
+function printShapes() {
+  for (const level of LEVELS) {
+    const seen = new Map();
+    for (let day = 0; day < 60 && seen.size < 12; day++) {
+      const p = generatePuzzle(dateKeyForDay(day), level);
+      if (!seen.has(p.shapeName)) seen.set(p.shapeName, p.mask);
+    }
+    console.log('\n' + level.toUpperCase() + ' — ' + seen.size + ' shapes in the first 60 days');
+    for (const [name, mask] of seen) {
+      console.log('\n' + name);
+      console.log(mask.map((row) => row.map((cell) => (cell ? '#' : '.')).join('')).join('\n'));
+    }
+  }
 }
+
+function main() {
+  if (process.argv.includes('--shapes')) {
+    printShapes();
+    return;
+  }
+
+  const started = Date.now();
+  const totals = [];
+  const allProblems = [];
+  let uniqueOverall = true;
+
+  console.log('QUIVER generator check — ' + DAYS + ' days x ' + LEVELS.length + ' levels\n');
+
+  for (const level of LEVELS) {
+    const cfg = CFG[level];
+    const signatures = new Set();
+    const shapeNames = new Set();
+    let minArrows = Infinity;
+    let maxArrows = -Infinity;
+    let minDepth = Infinity;
+    let maxDepth = -Infinity;
+    let minIce = Infinity;
+    let maxIce = -Infinity;
+    let minTaps = Infinity;
+    let maxTaps = -Infinity;
+
+    for (let day = 0; day < DAYS; day++) {
+      const key = dateKeyForDay(day);
+      let first;
+      let second;
+      try {
+        first = generatePuzzle(key, level);
+        second = generatePuzzle(key, level);
+      } catch (err) {
+        allProblems.push('day ' + day + ' / ' + level + ': threw ' + err.message);
+        continue;
+      }
+
+      if (JSON.stringify(first) !== JSON.stringify(second)) {
+        allProblems.push('day ' + day + ' / ' + level + ': not deterministic');
+      }
+
+      const problems = checkPuzzle(first, cfg, level, day);
+      for (const p of problems) allProblems.push(p);
+
+      const arrows = first.arrows.length;
+      const ice = first.arrows.filter((a) => a.ice).length;
+      signatures.add(signature(first));
+      shapeNames.add(first.shapeName);
+      minArrows = Math.min(minArrows, arrows);
+      maxArrows = Math.max(maxArrows, arrows);
+      minDepth = Math.min(minDepth, first.depth);
+      maxDepth = Math.max(maxDepth, first.depth);
+      minIce = Math.min(minIce, ice);
+      maxIce = Math.max(maxIce, ice);
+      minTaps = Math.min(minTaps, first.parTaps);
+      maxTaps = Math.max(maxTaps, first.parTaps);
+    }
+
+    const unique = signatures.size / DAYS;
+    if (unique < 0.95) uniqueOverall = false;
+    if (shapeNames.size < 8) {
+      allProblems.push(level + ': only ' + shapeNames.size + ' distinct shapes across ' + DAYS + ' days, need at least 8');
+    }
+    totals.push({
+      level: level,
+      unique: unique,
+      shapes: shapeNames.size,
+      arrows: minArrows + '-' + maxArrows,
+      depth: minDepth + '-' + maxDepth,
+      ice: minIce + '-' + maxIce,
+      taps: minTaps + '-' + maxTaps
+    });
+
+    const ok = allProblems.filter((p) => p.indexOf('/ ' + level) !== -1).length === 0;
+    console.log(
+      (level + '        ').slice(0, 8) +
+      ' arrows ' + (minArrows + '-' + maxArrows) +
+      ' | depth ' + (minDepth + '-' + maxDepth) +
+      ' | ice ' + (minIce + '-' + maxIce) +
+      ' | taps ' + (minTaps + '-' + maxTaps) +
+      ' | shapes ' + shapeNames.size +
+      ' | unique ' + Math.round(unique * 100) + '%' +
+      ' | ' + (ok ? 'OK' : 'FAIL')
+    );
+  }
+
+  const seconds = ((Date.now() - started) / 1000).toFixed(1);
+  const totalPuzzles = DAYS * LEVELS.length;
+
+  if (allProblems.length === 0 && uniqueOverall) {
+    console.log('\nPASS — ' + totalPuzzles + ' puzzles, ' + (totalPuzzles * 2) + ' generations in ' + seconds + 's');
+    console.log('Every puzzle is deterministic, in-range, inside its shape, non-overlapping, ice-correct, solvable.');
+    return;
+  }
+
+  console.log('\nFAILED — ' + allProblems.length + ' problem(s)');
+  for (const p of allProblems.slice(0, 25)) console.log('  • ' + p);
+  if (allProblems.length > 25) console.log('  … ' + (allProblems.length - 25) + ' more');
+  if (!uniqueOverall) console.log('  • uniqueness below 95%');
+  process.exitCode = 1;
+}
+
+main();
