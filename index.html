@@ -3,44 +3,162 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#05080f">
-  <meta name="description" content="QUIVER — a free daily arrow puzzle. Every day brings three new boards hidden inside a shape.">
+  <meta name="theme-color" content="#0f1226">
+  <meta name="description" content="QUIVER — a free daily arrow puzzle. Slide every arrow off the board, inside a new shape every day.">
   <title>QUIVER — Daily Arrow Puzzle</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M9 23 L23 9 M23 9 h-8 M23 9 v8' stroke='%235eead4' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1226'/%3E%3Cpath d='M8 24 L24 8 M24 8 h-9 M24 8 v9' stroke='%234de3b0' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="wrap">
-    <header class="top">
-      <p class="eyebrow">Daily puzzle</p>
-      <h1 class="logo">QUIVER</h1>
-      <p class="tagline">Fire every arrow off the board.</p>
+  <div class="bg" aria-hidden="true">
+    <span class="glow glow--mint"></span>
+    <span class="glow glow--violet"></span>
+    <div id="particles" class="particles"></div>
+  </div>
+
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M7 25 L25 7 M25 7 h-10 M25 7 v10" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h1 class="logo">QUIVER</h1>
+        <span class="puzzle-no" id="puzzle-no">#1</span>
+      </div>
+      <div class="tools">
+        <button class="tool" id="btn-help" aria-label="How to play"><span aria-hidden="true">❓</span><small>Help</small></button>
+        <button class="tool" id="btn-stats" aria-label="Your stats"><span aria-hidden="true">📊</span><small>Stats</small></button>
+        <button class="tool" id="btn-archive" aria-label="Puzzle archive"><span aria-hidden="true">📅</span><small>Archive</small></button>
+      </div>
     </header>
 
-    <section class="hud" aria-label="Puzzle details">
-      <span id="shape-chip" class="chip">Today's shape: …</span>
-      <span id="puzzle-chip" class="chip chip--quiet">Puzzle #…</span>
-    </section>
+    <div class="tabs" role="tablist" aria-label="Difficulty">
+      <button class="tab is-active" id="tab-easy" data-level="easy" role="tab" aria-selected="true">EASY</button>
+      <button class="tab" id="tab-medium" data-level="medium" role="tab" aria-selected="false">MEDIUM</button>
+      <button class="tab" id="tab-hard" data-level="hard" role="tab" aria-selected="false">HARD</button>
+    </div>
 
-    <section class="board-card">
-      <div id="board" class="board" aria-live="polite">
-        <p class="board-fallback">Loading today's board…</p>
-      </div>
-    </section>
+    <div class="archive-bar" id="archive-bar" hidden>
+      <span id="archive-label"></span>
+      <button class="mini" id="btn-today" type="button">Back to today</button>
+    </div>
 
-    <p id="meta" class="meta" aria-live="polite"></p>
+    <div class="info-row">
+      <span class="info info--shape" id="shape-label">Today’s shape: …</span>
+      <span class="info" id="arrows-left">Arrows left: 0</span>
+      <span class="info" id="mistakes">Oops: 0</span>
+      <span class="combo" id="combo" aria-live="polite"></span>
+    </div>
 
-    <p class="hint">Tap an arrow and it slides the way it points. A blocked arrow bumps and costs a mistake.</p>
+    <div class="board-shell" id="board-shell">
+      <div class="board" id="board" role="group" aria-label="Puzzle board"></div>
+      <div class="board-badge" id="board-badge" hidden></div>
+    </div>
 
-    <footer class="foot">
-      <span class="dot" aria-hidden="true"></span>
-      New boards every day · EASY now, MEDIUM and HARD as you go
-    </footer>
+    <div class="controls">
+      <button class="ctl" id="btn-undo" type="button"><span aria-hidden="true">↩</span> Undo</button>
+      <button class="ctl" id="btn-hint" type="button"><span aria-hidden="true">💡</span> <span id="hint-label">Hint</span></button>
+      <button class="ctl" id="btn-restart" type="button"><span aria-hidden="true">⟲</span> Restart</button>
+    </div>
+
+    <p class="day-note" id="day-note" hidden></p>
   </main>
 
-  <noscript>
-    <p class="noscript">QUIVER needs JavaScript turned on to draw the puzzle.</p>
-  </noscript>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-text"></span>
+    <button class="toast-action" id="toast-action" type="button" hidden>Load</button>
+  </div>
+
+  <div class="confetti" id="confetti" aria-hidden="true"></div>
+
+  <!-- Help -->
+  <div class="overlay" id="help-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <button class="modal-x" data-close aria-label="Close">✕</button>
+      <h2 id="help-title">How to play</h2>
+      <ul class="help-list">
+        <li><span class="help-emoji" aria-hidden="true">🏹</span><span>Tap a free arrow and it slides off the board the way it points.</span></li>
+        <li><span class="help-emoji" aria-hidden="true">🧱</span><span>Blocked? It bumps and flashes red. Free the arrow ahead of it first.</span></li>
+        <li><span class="help-emoji" aria-hidden="true">❄️</span><span>Ice arrows (pale blue) crack on the first tap and fly on the second.</span></li>
+        <li><span class="help-emoji" aria-hidden="true">⚡</span><span>Clear arrows within 1.5s of each other to build a combo. Just for fun.</span></li>
+      </ul>
+      <p class="help-stars">⭐ 0–1 mistakes = ⭐⭐⭐ · 2–3 = ⭐⭐ · 4+ = ⭐</p>
+      <p class="help-keys">Keys: U undo · H hint · R restart</p>
+      <div class="modal-actions">
+        <button class="btn btn--ghost" id="btn-replay-tutorial" type="button">Watch tutorial</button>
+        <button class="btn" data-close type="button">Got it</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Stats -->
+  <div class="overlay" id="stats-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="stats-title">
+      <button class="modal-x" data-close aria-label="Close">✕</button>
+      <h2 id="stats-title">Your stats</h2>
+      <div class="stat-grid">
+        <div class="stat"><b id="stat-played">0</b><span>Played</span></div>
+        <div class="stat"><b id="stat-solved">0</b><span>Solved</span></div>
+        <div class="stat"><b id="stat-streak">0</b><span>Streak</span></div>
+        <div class="stat"><b id="stat-best">0</b><span>Best</span></div>
+      </div>
+      <p class="stat-avg">Average stars: <b id="stat-avg">—</b></p>
+      <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
+    </section>
+  </div>
+
+  <!-- Archive -->
+  <div class="overlay" id="archive-modal" hidden>
+    <section class="modal modal--tall" role="dialog" aria-modal="true" aria-labelledby="archive-title">
+      <button class="modal-x" data-close aria-label="Close">✕</button>
+      <h2 id="archive-title">Archive</h2>
+      <p class="modal-sub">Every puzzle since launch · newest first</p>
+      <div class="archive-list" id="archive-list"></div>
+      <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
+    </section>
+  </div>
+
+  <!-- Result -->
+  <div class="overlay overlay--sheet" id="result-modal" hidden>
+    <section class="modal modal--sheet" role="dialog" aria-modal="true" aria-labelledby="result-title">
+      <div class="complete-banner" id="complete-banner" hidden>Quiver complete! 🏹</div>
+      <h2 id="result-title">Board cleared!</h2>
+      <p class="result-sub" id="result-sub"></p>
+      <div class="stars" id="result-stars" aria-label="Star rating"></div>
+      <p class="result-detail" id="result-detail"></p>
+      <div class="modal-actions">
+        <button class="btn" id="btn-next" type="button" hidden>Next →</button>
+        <button class="btn btn--ghost" id="btn-share" type="button">Share</button>
+        <button class="btn btn--ghost" data-close type="button">Close</button>
+      </div>
+      <p class="countdown-line">Next puzzle in <b id="countdown">00:00:00</b></p>
+    </section>
+  </div>
+
+  <!-- Restart confirm -->
+  <div class="overlay" id="confirm-modal" hidden>
+    <section class="modal modal--small" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Restart this board?</h2>
+      <p class="modal-sub" id="confirm-text">Arrows come back and mistakes reset. Hints used stay used.</p>
+      <div class="modal-actions">
+        <button class="btn btn--ghost" data-close type="button">Keep playing</button>
+        <button class="btn" id="confirm-yes" type="button">Restart</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Tutorial -->
+  <div class="overlay overlay--tut" id="tutorial" hidden>
+    <section class="tut-card" role="dialog" aria-modal="true" aria-labelledby="tut-bubble">
+      <button class="modal-x" id="tut-skip" aria-label="Skip tutorial" type="button">✕</button>
+      <p class="tut-bubble" id="tut-bubble">Tap the glowing arrow to slide it out!</p>
+      <div class="board board--tut" id="tut-board"></div>
+      <p class="tut-caption" id="tut-caption">No mistakes in here — this is a practice board.</p>
+      <button class="btn" id="tut-continue" type="button" hidden>You’re ready! 🎉</button>
+    </section>
+  </div>
+
+  <noscript><p class="noscript">QUIVER needs JavaScript turned on to draw the puzzle.</p></noscript>
 
   <script src="generator.js"></script>
   <script src="app.js"></script>
