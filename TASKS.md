@@ -1,5 +1,11 @@
 # TASKS.md — Core Temp
 
+> **QUIVER replaces Core Temp (started 13 Dec 2026).** Stage 1 is done on branch `quiver`:
+> `generator.js` + independent `check-generator.js` (400 days x 3 levels pass) + a static
+> preview of today's EASY board in `index.html`/`app.js`/`style.css`.
+> Next: tapping (fly off, bump + mistake, undo), combo, then Medium/Hard, storage and polish.
+> Everything below this line describes the old Core Temp game and is out of date.
+
 Rules: one task at a time, in order. After each task: test it, tick the box, commit and push.
 Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17 Dec, 10:15 AM IST — never rely on it.
 
