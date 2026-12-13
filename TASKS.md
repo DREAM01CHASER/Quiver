@@ -1,10 +1,11 @@
 # TASKS.md — Core Temp
 
-> **QUIVER replaces Core Temp (started 13 Dec 2026).** Stage 1 is done on branch `quiver`:
-> `generator.js` + independent `check-generator.js` (400 days x 3 levels pass) + a static
-> preview of today's EASY board in `index.html`/`app.js`/`style.css`.
-> Next: tapping (fly off, bump + mistake, undo), combo, then Medium/Hard, storage and polish.
-> Everything below this line describes the old Core Temp game and is out of date.
+> **QUIVER replaces Core Temp (started 13 Dec 2026).** The full game is built on branch `quiver`:
+> `generator.js` + independent `check-generator.js` (400 days × 3 levels pass), and
+> `index.html` / `style.css` / `app.js` with the tutorial, tap-to-fly-off, blocked bumps, ice,
+> undo/hint/restart, combo, win confetti, result + share, stats, archive, countdown, level
+> unlocks and per-board progress. Remaining: real-phone check and Cloudflare Pages.
+> Everything below the Phase line describes the old Core Temp game and is out of date.
 
 Rules: one task at a time, in order. After each task: test it, tick the box, commit and push.
 Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17 Dec, 10:15 AM IST — never rely on it.
@@ -67,6 +68,9 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - [ ] 5.15 Commit and push
 
 ## Handoff notes (newest first — each AI tool adds 2–3 lines here at the end of a session)
+- 2026-12-13 (QUIVER stage 2, branch `quiver`): the full game is built on top of the stage-1 generator — tap-to-fly-off with trail and sparkles, blocked bump + red flash + buzz + toast, ice crack then fire, undo (history stack), 3 hints on Medium/Hard, restart confirm, combo bubble, win pulse + 50 emoji confetti + result sheet with stars, share text, stats, archive, countdown, first-visit 3-arrow tutorial (replayable from ❓), per-board progress saved under `quiver:v1:progress:<dateKey>:<level>`, level unlock, and a once-a-minute date-change toast.
+- Verified: `node check-generator.js` passes (400 days × 3 levels). A jsdom play-through of the real page passes 68/68 checks (tutorial, blocked tap, ice, undo, restart, refresh mid-board, win/stars/share, unlock, archive, stats, storage blocked). Headless Edge at 360×640 and 1280×860: no horizontal scroll, board 336 px / 520 px, zero console errors.
+- Next: hand-test on a real phone, then Cloudflare Pages (still not deployed — `core-temp.pages.dev` does not resolve). `app.js` is now ~1400 lines, well over the ~500 line rule; splitting it (e.g. `ui.js`) needs a decision.
 - 2026-12-13 (Superbrain, phase 5): Added Easy/Normal levels, the first-visit tutorial, hint limits, Easy meltdown warnings, per-level stats and archive chips, level in the share text, and the full visual pass (gauge, cards, background, win/meltdown effects). SPEC.md sections 1–7 and 9 are updated to match.
 - Verified: `node check-generator.js` passes for both levels over 400 days; a jsdom play-through of the real page passes 64/64 checks with no page errors. Saving old-format results and stats still loads correctly.
 - Next: play it by hand in a browser at 360px (5.14), then commit and push (5.15). app.js is 747 lines, over the ~500 rule — the next feature should go in views.js or a new file (ask first).
@@ -75,9 +79,10 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - Next: push to GitHub + Cloudflare (nothing is committed — there is no git repo here), hand-test on a real 360px phone, then 3.7–3.8 and Phase 4.
 
 ## Known issues
-- app.js is 747 lines (the limit is "about 500"). The next feature should go in views.js; splitting app.js needs a decision first.
-- The 360px layout has been checked structurally (no fixed widths that overflow, tap targets ≥48px) but not in a real browser.
-- Pre-level progress keys (`coretemp:v1:progress:<dateKey>`) are ignored after this update, so a move history saved before it is not resumed.
+- `app.js` is ~1400 lines (the "about 500" rule). Everything is in one state object and one render pass, but splitting it would need a decision on a new file name.
+- The 360 px layout is verified in headless Edge (no horizontal scroll, tap targets ≥44 px); it has not been checked on a real phone yet.
+- Stage-1 Core Temp storage keys (`coretemp:v1:*`) and `views.js` are unused leftovers.
+- `core-temp.pages.dev` does not resolve yet: the Cloudflare Pages project still has to be created and pointed at this repo.
 
 ## Ideas (do NOT build unless all phases are done)
 - Shareable "challenge a friend" link with a custom puzzle
