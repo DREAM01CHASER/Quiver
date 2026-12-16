@@ -12,9 +12,9 @@ Plan to submit on Wed 16 Dec 2026. Hard cutoff is Thu 17 Dec 2026, 10:15 AM IST.
 
 ## Hard rules
 1. Plain HTML + CSS + vanilla JavaScript only. No frameworks, no bundler, no build step. The game must run by opening index.html or by running `npx serve .`.
-2. No backend, no database, no accounts, no external API calls, no analytics. Save data in localStorage, always wrapped in try/catch.
-3. No external images, fonts or CDN links. Use the system font stack, emoji, CSS and inline SVG only.
-4. Files: index.html, style.css, generator.js, app.js (optional: storage.js). Keep each file under about 500 lines. Do not create new folders unless asked.
+2. No backend, no database, no accounts, no external API calls, no analytics — with ONE optional exception: the nickname leaderboard (Supabase anonymous auth only), isolated in `auth.js` + `config.js`. The game must stay 100% playable when Supabase is unconfigured, offline or down. Save data in localStorage, always wrapped in try/catch. Never put a `service_role`/secret key in the repo (the anon key is public).
+3. No external images, fonts or CDN links. Use the system font stack, emoji, CSS and inline SVG only. The ONLY allowed external script is the pinned `@supabase/supabase-js@2.45.4` UMD build from `cdn.jsdelivr.net`, loaded lazily by `auth.js` (only when config is filled and the leaderboard is opened, Join is tapped, or a saved player exists).
+4. Files: index.html, style.css, generator.js, app.js, config.js, auth.js, terms.html, privacy.html (optional: storage.js). Keep each file under about 500 lines. Do not create new folders unless asked.
 5. generator.js must be pure (no DOM access) and must work both in the browser and in Node (see SPEC.md section 4).
 6. Mobile first: works at 360px width, no horizontal scroll, tap targets at least 48px.
 7. Do not change the game rules or scoring in SPEC.md without asking me.
