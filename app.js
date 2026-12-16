@@ -193,10 +193,27 @@
     lastLaunchAt: 0,
     hintId: null,
     hintTimer: null,
+    enterAnim: false,   // UI only: pop arrows in once on a freshly loaded board
     done: false,
     counted: false,
     archive: false
   };
+
+  /* -------------------------- colour helpers --------------------------- */
+
+  function hexToRgb(hex) {
+    var h = String(hex).replace('#', '');
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+
+  // Mix a hex colour toward `target` (an [r,g,b] array) by `amount` 0..1.
+  function mixHex(hex, target, amount) {
+    var c = hexToRgb(hex);
+    return '#' + c.map(function (v, i) {
+      var s = Math.round(v + (target[i] - v) * amount).toString(16);
+      return s.length < 2 ? '0' + s : s;
+    }).join('');
+  }
 
   function aliveArrows() {
     if (!state.puzzle) return [];
@@ -379,20 +396,42 @@
     return { cell: CELL, pad: PAD, w: state.puzzle.cols * CELL + PAD * 2, h: state.puzzle.rows * CELL + PAD * 2 };
   }
 
-  function buildDefs(ns) {
+  // Vertical gradients use board user space so they also work on thin
+  // strokes (a zero-height bounding box breaks objectBoundingBox gradients
+  // on horizontal lines). Top of the board = lighter, bottom = darker.
+  function buildDefs(ns, m) {
     var defs = svgNode('defs');
-    var dots = svgNode('pattern', { id: ns + '-dots', width: 18, height: 18, patternUnits: 'userSpaceOnUse' });
-    dots.appendChild(svgNode('circle', { cx: 2, cy: 2, r: 1.1, fill: 'rgba(255,255,255,0.11)' }));
-    defs.appendChild(dots);
+
+    function vGrad(id, stops) {
+      var g = svgNode('linearGradient', {
+        id: ns + '-' + id, gradientUnits: 'userSpaceOnUse',
+        x1: 0, y1: 0, x2: 0, y2: m.h
+      });
+      stops.forEach(function (s) { g.appendChild(svgNode('stop', { offset: s[0], 'stop-color': s[1] })); });
+      defs.appendChild(g);
+    }
 
     COLOURS.forEach(function (colour, i) {
-      var f = svgNode('filter', { id: ns + '-glow-' + i, x: '-60%', y: '-60%', width: '220%', height: '220%' });
-      f.appendChild(svgNode('feDropShadow', { dx: 0, dy: 0, stdDeviation: 4, 'flood-color': colour, 'flood-opacity': 0.6 }));
-      defs.appendChild(f);
+      vGrad('grad-' + i, [
+        [0, mixHex(colour, [255, 255, 255], 0.5)],
+        [0.52, colour],
+        [1, mixHex(colour, [6, 8, 24], 0.42)]
+      ]);
     });
-    var ice = svgNode('filter', { id: ns + '-glow-ice', x: '-60%', y: '-60%', width: '220%', height: '220%' });
-    ice.appendChild(svgNode('feDropShadow', { dx: 0, dy: 0, stdDeviation: 4, 'flood-color': ICE_COLOUR, 'flood-opacity': 0.7 }));
-    defs.appendChild(ice);
+    vGrad('grad-ice', [[0, '#ffffff'], [0.45, '#d9f3ff'], [1, '#8bc6e6']]);
+
+    // Tile gradients live on rects, so objectBoundingBox is fine here.
+    var tile = svgNode('linearGradient', { id: ns + '-tile', x1: 0, y1: 0, x2: 0, y2: 1 });
+    [[0, '#303b74'], [0.55, '#232d5c'], [1, '#1a2149']].forEach(function (s) {
+      tile.appendChild(svgNode('stop', { offset: s[0], 'stop-color': s[1] }));
+    });
+    defs.appendChild(tile);
+
+    var outline = svgNode('linearGradient', { id: ns + '-outline', x1: 0, y1: 0, x2: 1, y2: 1 });
+    [[0, '#b3ffec'], [0.5, '#6ff0d0'], [1, '#5bc8ff']].forEach(function (s) {
+      outline.appendChild(svgNode('stop', { offset: s[0], 'stop-color': s[1] }));
+    });
+    defs.appendChild(outline);
     return defs;
   }
 
@@ -401,83 +440,185 @@
     return 'Arrow ' + (a.id + 1) + ', pointing ' + dir + ', ' + a.len + (a.len > 1 ? ' cells' : ' cell') + (a.ice ? ', ice' : '');
   }
 
+  // Outline around every cell inside the mask: edges that touch a cell
+  // outside the shape (or the grid border).
+  function shapeOutlinePath(p, m) {
+    var inset = 1.5, seg = [];
+    for (var r = 0; r < p.rows; r++) {
+      for (var c = 0; c < p.cols; c++) {
+        if (!p.mask[r][c]) continue;
+        var x0 = m.pad + c * m.cell + inset, y0 = m.pad + r * m.cell + inset;
+        var x1 = m.pad + (c + 1) * m.cell - inset, y1 = m.pad + (r + 1) * m.cell - inset;
+        if (r === 0 || !p.mask[r - 1][c]) seg.push('M' + x0 + ' ' + y0 + 'L' + x1 + ' ' + y0);
+        if (r === p.rows - 1 || !p.mask[r + 1][c]) seg.push('M' + x0 + ' ' + y1 + 'L' + x1 + ' ' + y1);
+        if (c === 0 || !p.mask[r][c - 1]) seg.push('M' + x0 + ' ' + y0 + 'L' + x0 + ' ' + y1);
+        if (c === p.cols - 1 || !p.mask[r][c + 1]) seg.push('M' + x1 + ' ' + y0 + 'L' + x1 + ' ' + y1);
+      }
+    }
+    return seg.join(' ');
+  }
+
+  // Six-armed snowflake with little branches, drawn as one path.
+  function flakePath(cx, cy, r) {
+    var out = [];
+    for (var k = 0; k < 6; k++) {
+      var a = (Math.PI / 3) * k - Math.PI / 2;
+      var ux = Math.cos(a), uy = Math.sin(a);
+      out.push('M' + (cx + ux * r * 0.1).toFixed(2) + ' ' + (cy + uy * r * 0.1).toFixed(2) +
+        'L' + (cx + ux * r).toFixed(2) + ' ' + (cy + uy * r).toFixed(2));
+      var bx = cx + ux * r * 0.6, by = cy + uy * r * 0.6;
+      for (var s = -1; s <= 1; s += 2) {
+        var ba = a + s * 0.95;
+        out.push('M' + bx.toFixed(2) + ' ' + by.toFixed(2) +
+          'L' + (bx + Math.cos(ba) * r * 0.36).toFixed(2) + ' ' + (by + Math.sin(ba) * r * 0.36).toFixed(2));
+      }
+    }
+    return out.join('');
+  }
+
+  // Jagged crack with two branches running across the whole arrow.
+  function crackPaths(tx, ty, dc, dr, C, len, px, py) {
+    var L = (len - 1) + 0.72;
+    function pt(f, o) {
+      return [(tx + dc * L * C * f + px * o * C).toFixed(2), (ty + dr * L * C * f + py * o * C).toFixed(2)];
+    }
+    var spine = [[0.02, 0.08], [0.27, -0.2], [0.54, 0.17], [0.78, -0.14], [0.92, 0.04]];
+    var d = 'M' + spine.map(function (s) { return pt(s[0], s[1]).join(' '); }).join('L');
+    d += 'M' + pt(0.27, -0.2).join(' ') + 'L' + pt(0.36, -0.42).join(' ');
+    d += 'M' + pt(0.54, 0.17).join(' ') + 'L' + pt(0.62, 0.36).join(' ');
+    return d;
+  }
+
+  // One arrow design for every length: rounded shaft + clear head, gradient
+  // fill, top highlight and a soft vector glow (no SVG filters). A length-1
+  // arrow is simply a short shaft stub + head.
   function drawArrow(a, m, ns, opts) {
     var d = delta(a.dir), dr = d[0], dc = d[1];
-    var colour = a.ice ? ICE_COLOUR : COLOURS[a.id % COLOURS.length];
-    var glow = 'url(#' + ns + '-glow-' + (a.ice ? 'ice' : a.id % COLOURS.length) + ')';
+    var C = m.cell;
+    var idx = a.id % COLOURS.length;
+    var colour = a.ice ? ICE_COLOUR : COLOURS[idx];
+    var grad = 'url(#' + ns + '-grad-' + (a.ice ? 'ice' : idx) + ')';
 
-    var tailX = m.pad + a.c * m.cell + m.cell / 2;
-    var tailY = m.pad + a.r * m.cell + m.cell / 2;
-    var headX = tailX + dc * (a.len - 1) * m.cell;
-    var headY = tailY + dr * (a.len - 1) * m.cell;
+    var tailX = m.pad + a.c * C + C / 2;
+    var tailY = m.pad + a.r * C + C / 2;
+    var hx = tailX + dc * (a.len - 1) * C;
+    var hy = tailY + dr * (a.len - 1) * C;
+    var px = -dr, py = dc;                 // perpendicular to the arrow
 
-    var tipX = headX + dc * m.cell * 0.34;
-    var tipY = headY + dr * m.cell * 0.34;
-    var baseX = headX - dc * m.cell * 0.18;
-    var baseY = headY - dr * m.cell * 0.18;
-    var half = m.cell * 0.38;
-    var px = -dr, py = dc;
-    var startX = tailX - dc * m.cell * 0.04;
-    var startY = tailY - dr * m.cell * 0.04;
+    var tipX = hx + dc * C * 0.38, tipY = hy + dr * C * 0.38;
+    var baseX = hx - dc * C * 0.18, baseY = hy - dr * C * 0.18;
+    var half = C * 0.36;
+    var w1x = baseX + px * half, w1y = baseY + py * half;
+    var w2x = baseX - px * half, w2y = baseY - py * half;
+    var tailEndX = tailX - dc * C * 0.34, tailEndY = tailY - dr * C * 0.34;
+    var shaftEndX = baseX + dc * C * 0.06, shaftEndY = baseY + dr * C * 0.06;
 
-    var attrs = {
-      class: 'arrow' + (a.ice ? ' arrow--ice' : ''),
-      'data-id': a.id,
-      filter: glow,
-      role: 'button',
-      'aria-label': arrowLabel(a)
-    };
+    var cls = 'arrow' + (a.ice ? ' arrow--ice' : '');
+    if (opts.enter) cls += ' enter';
+    var attrs = { class: cls, 'data-id': a.id, role: 'button', 'aria-label': arrowLabel(a) };
+    if (opts.enter) attrs.style = '--i:' + (opts.order || 0);
     if (opts.interactive !== false) attrs.tabindex = '0';
-
     var g = svgNode('g', attrs);
 
-    // Invisible, generous hit area (helps thumbs on a grid of 9x9).
+    // Generous invisible hit area (helps thumbs on a 9x9 grid).
     if (a.len === 1) {
-      g.appendChild(svgNode('circle', {
-        cx: tailX, cy: tailY, r: m.cell * 0.46,
-        fill: '#000', 'fill-opacity': '0.001', stroke: 'none'
-      }));
+      g.appendChild(svgNode('circle', { cx: tailX, cy: tailY, r: C * 0.47, fill: '#000', 'fill-opacity': '0.001', stroke: 'none' }));
     } else {
       g.appendChild(svgNode('line', {
-        x1: tailX, y1: tailY, x2: headX, y2: headY,
-        stroke: '#000', 'stroke-opacity': '0.001', 'stroke-width': m.cell * 0.82, 'stroke-linecap': 'round'
+        x1: tailX, y1: tailY, x2: hx, y2: hy,
+        stroke: '#000', 'stroke-opacity': '0.001', 'stroke-width': C * 0.86, 'stroke-linecap': 'round'
       }));
     }
 
-    // Two-cell-or-longer arrows get a shaft; a single cell is just a clean head.
-    if (a.len > 1) {
-      g.appendChild(svgNode('line', {
-        x1: startX, y1: startY, x2: baseX, y2: baseY,
-        stroke: colour, 'stroke-width': m.cell * 0.24, 'stroke-linecap': 'round'
-      }));
-    }
+    // Soft coloured glow: a wide translucent shaft + head silhouette.
+    var glow = svgNode('g', { class: 'a-glow', 'aria-hidden': 'true' });
+    glow.appendChild(svgNode('line', {
+      x1: tailEndX, y1: tailEndY, x2: shaftEndX, y2: shaftEndY,
+      stroke: colour, 'stroke-opacity': '0.13', 'stroke-width': C * 0.52, 'stroke-linecap': 'round'
+    }));
+    var gs = 1.26;
+    glow.appendChild(svgNode('polygon', {
+      points: [
+        (hx + (tipX - hx) * gs) + ',' + (hy + (tipY - hy) * gs),
+        (hx + (w1x - hx) * gs) + ',' + (hy + (w1y - hy) * gs),
+        (hx + (w2x - hx) * gs) + ',' + (hy + (w2y - hy) * gs)
+      ].join(' '),
+      fill: colour, 'fill-opacity': '0.16'
+    }));
+    g.appendChild(glow);
+
+    // Rounded shaft (every arrow has one, even length 1).
+    g.appendChild(svgNode('line', {
+      x1: tailEndX, y1: tailEndY, x2: shaftEndX, y2: shaftEndY,
+      stroke: grad, 'stroke-width': C * 0.23, 'stroke-linecap': 'round', class: 'a-shaft'
+    }));
+
+    // Thin lighter edge running along the top side of the shaft.
+    var ox = dc !== 0 ? 0 : -C * 0.068, oy = dc !== 0 ? -C * 0.068 : 0;
+    g.appendChild(svgNode('line', {
+      x1: tailEndX + dc * C * 0.08 + ox, y1: tailEndY + dr * C * 0.08 + oy,
+      x2: shaftEndX - dc * C * 0.06 + ox, y2: shaftEndY - dr * C * 0.06 + oy,
+      stroke: '#ffffff', 'stroke-opacity': '0.48', 'stroke-width': C * 0.055, 'stroke-linecap': 'round', class: 'a-hi'
+    }));
+
+    // Arrowhead: gradient fill + a soft dark rim so it reads at any size.
+    g.appendChild(svgNode('polygon', {
+      points: [tipX, tipY, w1x, w1y, w2x, w2y].reduce(function (acc, v, i) {
+        return acc + (i % 2 ? ',' : (i ? ' ' : '')) + v.toFixed(2);
+      }, ''),
+      fill: grad, stroke: 'rgba(6, 8, 24, 0.38)', 'stroke-width': 1, 'stroke-linejoin': 'round', class: 'a-head'
+    }));
+
+    // Glossy facet on the upper edge of the head.
+    var topW = (w1y < w2y || (w1y === w2y && w1x < w2x)) ? [w1x, w1y] : [w2x, w2y];
     g.appendChild(svgNode('polygon', {
       points: [
-        tipX + ',' + tipY,
-        (baseX + px * half) + ',' + (baseY + py * half),
-        (baseX - px * half) + ',' + (baseY - py * half)
+        tipX.toFixed(2) + ',' + tipY.toFixed(2),
+        (tipX + (topW[0] - tipX) * 0.58).toFixed(2) + ',' + (tipY + (topW[1] - tipY) * 0.58).toFixed(2),
+        (tipX + (baseX - tipX) * 0.55).toFixed(2) + ',' + (tipY + (baseY - tipY) * 0.55).toFixed(2)
       ].join(' '),
-      fill: colour
+      fill: '#ffffff', 'fill-opacity': '0.3', class: 'a-head-hi'
     }));
 
     if (a.ice) {
-      // Put the snowflake near the tail so it never hides under the arrowhead.
-      var frac = a.len > 1 ? 0.3 : 0;
-      var midX = tailX + dc * (headX - tailX) * frac;
-      var midY = tailY + dr * (headY - tailY) * frac;
-      var mark = svgNode('text', { x: midX, y: midY, class: 'ice-mark', 'font-size': (m.cell * 0.28).toFixed(1) });
-      mark.textContent = '❄';
-      g.appendChild(mark);
+      // Frosted snowflake sits on the shaft near the tail (or on the stub).
+      var fcx, fcy, fr;
+      if (a.len > 1) {
+        fcx = tailX + dc * C * 0.28; fcy = tailY + dr * C * 0.28; fr = C * 0.145;
+      } else {
+        fcx = tailX - dc * C * 0.23; fcy = tailY - dr * C * 0.23; fr = C * 0.108;
+      }
+      var fd = flakePath(fcx, fcy, fr);
+      g.appendChild(svgNode('path', {
+        d: fd, fill: 'none', stroke: '#17324d', 'stroke-opacity': '0.55',
+        'stroke-width': C * 0.085, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ice-flake-shadow'
+      }));
+      g.appendChild(svgNode('path', {
+        d: fd, fill: 'none', stroke: '#ffffff', 'stroke-opacity': '0.96',
+        'stroke-width': C * 0.042, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ice-flake'
+      }));
 
       if (opts.cracked && opts.cracked.has(a.id)) {
-        var jag = [
-          'M' + (midX - px * m.cell * 0.24) + ' ' + (midY - py * m.cell * 0.24),
-          'L' + (midX + dc * m.cell * 0.1 - px * m.cell * 0.02) + ' ' + (midY + dr * m.cell * 0.1 - py * m.cell * 0.02),
-          'L' + (midX + px * m.cell * 0.2 + dc * m.cell * 0.02) + ' ' + (midY + py * m.cell * 0.2 + dr * m.cell * 0.02)
-        ].join(' ');
-        g.appendChild(svgNode('path', { d: jag, class: 'ice-crack', 'stroke-width': (m.cell * 0.03).toFixed(2) }));
+        var cd = crackPaths(tailX, tailY, dc, dr, C, a.len, px, py);
+        g.appendChild(svgNode('path', {
+          d: cd, fill: 'none', stroke: '#0f2c47', 'stroke-opacity': '0.9',
+          'stroke-width': C * 0.062, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ice-crack'
+        }));
+        g.appendChild(svgNode('path', {
+          d: cd, fill: 'none', stroke: '#ffffff', 'stroke-opacity': '0.7',
+          transform: 'translate(' + (-C * 0.018) + ' ' + (-C * 0.018) + ')',
+          'stroke-width': C * 0.026, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ice-crack-hi'
+        }));
       }
     }
+
+    // Keyboard focus ring around the arrow's cells.
+    var fx = Math.min(tailX, hx) - C * 0.44, fy = Math.min(tailY, hy) - C * 0.44;
+    g.appendChild(svgNode('rect', {
+      x: fx.toFixed(2), y: fy.toFixed(2),
+      width: (Math.abs(hx - tailX) + C * 0.88).toFixed(2), height: (Math.abs(hy - tailY) + C * 0.88).toFixed(2),
+      rx: 12, class: 'focus-ring'
+    }));
 
     if (opts.hintId === a.id) {
       var minR = Math.min(a.r, a.r + dr * (a.len - 1));
@@ -490,11 +631,10 @@
         rx: 13, class: 'hint-ring'
       }));
     }
-
     return g;
   }
 
-  function buildSvgFor(p, removed, cracked, hintId, interactive, label) {
+  function buildSvgFor(p, removed, cracked, hintId, interactive, label, extra) {
     var m = { cell: CELL, pad: PAD, w: p.cols * CELL + PAD * 2, h: p.rows * CELL + PAD * 2 };
     var ns = 'q';
     var alive = p.arrows.filter(function (a) { return !removed.has(a.id); });
@@ -507,37 +647,57 @@
     var title = svgNode('title');
     title.textContent = p.shapeName + ' — ' + alive.length + ' arrows left';
     svg.appendChild(title);
-    svg.appendChild(buildDefs(ns));
+    svg.appendChild(buildDefs(ns, m));
 
-    svg.appendChild(svgNode('rect', {
-      x: m.pad, y: m.pad, width: p.cols * m.cell, height: p.rows * m.cell,
-      rx: 16, fill: 'url(#' + ns + '-dots)'
-    }));
-
+    // Board cells: flat dark squares outside the shape, raised bevel tiles inside.
+    var offs = svgNode('g', { class: 'tiles-off', 'aria-hidden': 'true' });
+    var tiles = svgNode('g', { class: 'tiles', 'aria-hidden': 'true' });
     for (var r = 0; r < p.rows; r++) {
       for (var c = 0; c < p.cols; c++) {
-        if (!p.mask[r][c]) continue;
-        svg.appendChild(svgNode('rect', {
-          x: m.pad + c * m.cell + 3, y: m.pad + r * m.cell + 3,
-          width: m.cell - 6, height: m.cell - 6, rx: 11, class: 'tile'
+        var tx = m.pad + c * m.cell + 3, ty = m.pad + r * m.cell + 3, ts = m.cell - 6;
+        if (!p.mask[r][c]) {
+          offs.appendChild(svgNode('rect', { x: tx, y: ty, width: ts, height: ts, rx: 11, class: 'tile-off' }));
+          continue;
+        }
+        tiles.appendChild(svgNode('rect', {
+          x: tx, y: ty, width: ts, height: ts, rx: 11, class: 'tile', fill: 'url(#' + ns + '-tile)'
+        }));
+        // Thin top bevel highlight gives the soft raised feel.
+        tiles.appendChild(svgNode('rect', {
+          x: tx + 9, y: ty + 3, width: ts - 18, height: 2.4, rx: 1.2, class: 'tile-hi'
         }));
       }
     }
+    svg.appendChild(offs);
+    svg.appendChild(tiles);
 
-    var opts = { cracked: cracked, hintId: hintId, interactive: interactive !== false };
-    var hinted = null;
+    // Lit outline tracing the shape.
+    var outlineD = shapeOutlinePath(p, m);
+    if (outlineD) {
+      svg.appendChild(svgNode('path', { d: outlineD, class: 'shape-glow', 'stroke-width': 15, 'stroke-opacity': 0.15 }));
+      svg.appendChild(svgNode('path', {
+        d: outlineD, class: 'shape-line', stroke: 'url(#' + ns + '-outline)', 'stroke-width': 4.5
+      }));
+    }
+
+    var opts = {
+      cracked: cracked, hintId: hintId, interactive: interactive !== false,
+      enter: !!(extra && extra.enter), order: 0
+    };
+    var hinted = null, hintedOrder = 0, order = 0;
     alive.forEach(function (a) {
-      if (a.id === hintId) { hinted = a; return; }
+      opts.order = order++;
+      if (a.id === hintId) { hinted = a; hintedOrder = opts.order; return; }
       svg.appendChild(drawArrow(a, m, ns, opts));
     });
     // Draw the hinted arrow last so its pulsing ring sits on top.
-    if (hinted) svg.appendChild(drawArrow(hinted, m, ns, opts));
+    if (hinted) { opts.order = hintedOrder; svg.appendChild(drawArrow(hinted, m, ns, opts)); }
     return svg;
   }
 
-  function buildBoardSvg() {
+  function buildBoardSvg(enter) {
     var label = state.mode === 'levels' ? 'Level ' + state.levelNum + ' board' : 'Daily board';
-    return buildSvgFor(state.puzzle, state.removed, state.cracked, state.hintId, true, label);
+    return buildSvgFor(state.puzzle, state.removed, state.cracked, state.hintId, true, label, { enter: enter });
   }
 
   /* ------------------------------- render ------------------------------ */
@@ -545,13 +705,22 @@
   function renderBoard() {
     clear(el.board);
     if (!state.puzzle) return;
-    el.board.appendChild(buildBoardSvg());
+    var enter = state.enterAnim && !reduceMotion;
+    state.enterAnim = false;          // only the first render of a board pops in
+    el.board.appendChild(buildBoardSvg(enter));
+    if (enter) {
+      var popped = el.board.querySelectorAll('g.arrow.enter');
+      var ms = popped.length * 60 + 420;
+      setTimeout(function () {
+        Array.prototype.forEach.call(popped, function (g) { g.classList.remove('enter'); });
+      }, ms);
+    }
     if (state.done) {
       var stars = state.mode === 'levels'
         ? levelStars(state.levelNum) || starsFor(state.mistakes)
         : (dailyResult(state.dateKey) ? dailyResult(state.dateKey).stars : starsFor(state.mistakes));
       el.badge.hidden = false;
-      el.badge.textContent = 'Solved ' + '⭐'.repeat(stars);
+      el.badge.textContent = 'Solved ' + '★'.repeat(stars);
     } else {
       el.badge.hidden = true;
     }
@@ -559,8 +728,7 @@
 
   function renderInfo() {
     if (!state.puzzle) return;
-    var prefix = state.mode === 'levels' ? 'Shape: ' : (state.archive ? 'Shape: ' : 'Today’s shape: ');
-    el.shape.textContent = prefix + state.puzzle.shapeName;
+    el.shape.textContent = state.puzzle.shapeName;
     el.arrowsLeft.textContent = 'Arrows left: ' + aliveArrows().length;
     el.mistakes.textContent = 'Oops: ' + state.mistakes;
     if (state.combo >= 2) {
@@ -643,6 +811,7 @@
     var arrow = findArrow(id);
     if (!arrow || state.removed.has(id)) return;
     markStarted();
+    sfxTap();
     var blockers = blockersOf(arrow);
     if (blockers.length) { doBlocked(arrow, blockers); return; }
     if (arrow.ice && !state.cracked.has(id)) { doCrack(arrow); return; }
@@ -657,19 +826,21 @@
     clearHint();
     saveProgress();
     renderInfo();
+    sfxBlocked();
 
     var d = delta(arrow.dir);
     var bumpX = d[1] * CELL * 0.13;
     var bumpY = d[0] * CELL * 0.13;
     var hit = arrowNodes(arrow.id);
     hit.forEach(function (g) {
+      g.classList.remove('enter');
       g.style.setProperty('--bx', bumpX + 'px');
       g.style.setProperty('--by', bumpY + 'px');
       g.classList.add('bump', 'hit');
     });
     var blockedNodes = [];
     blockers.forEach(function (id) { blockedNodes = blockedNodes.concat(arrowNodes(id)); });
-    blockedNodes.forEach(function (g) { g.classList.add('hit'); });
+    blockedNodes.forEach(function (g) { g.classList.remove('enter'); g.classList.add('hit'); });
 
     setTimeout(function () {
       hit.forEach(function (g) { g.classList.remove('bump', 'hit'); });
@@ -687,6 +858,7 @@
     state.tapLog.push('🧊');
     clearHint();
     saveProgress();
+    sfxCrack();
     render();
     var g = arrowNodes(arrow.id)[0];
     if (g && !reduceMotion) {
@@ -712,6 +884,7 @@
     state.tapLog.push('🟩');
     bumpCombo();
     saveProgress();
+    sfxSlide();
     render();
     flightEffect(arrow);
     if (state.removed.size === state.puzzle.arrows.length) win();
@@ -744,6 +917,7 @@
     state.combo = 0;
     state.lastLaunchAt = 0;
     state.done = false;
+    state.enterAnim = true;
     clearTimeout(state.comboTimer);
     clearHint();
     saveProgress();
@@ -788,12 +962,139 @@
     renderTabs();
     renderInfo();
     renderControls();
+    sfxWin();
     if (!reduceMotion) {
       el.board.classList.add('is-won');
       setTimeout(function () { el.board.classList.remove('is-won'); }, 1800);
       confettiBurst();
     }
     setTimeout(openResult, reduceMotion ? 120 : 950);
+  }
+
+  /* -------------------------------- sound ------------------------------ */
+  // Tiny WebAudio blips only (no files). The AudioContext is created lazily on
+  // the first sound, i.e. after the player's first tap, and every sound is
+  // kept quiet through a low master gain.
+
+  var audio = { ctx: null, master: null, noise: null };
+  var soundOn = v2Get('sound', true) !== false;   // remembered preference, default ON
+
+  function audioCtx() {
+    if (!soundOn) return null;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audio.ctx) {
+        audio.ctx = new AC();
+        audio.master = audio.ctx.createGain();
+        audio.master.gain.value = 0.5;
+        audio.master.connect(audio.ctx.destination);
+      }
+      if (audio.ctx.state === 'suspended' && audio.ctx.resume) {
+        var p = audio.ctx.resume();
+        if (p && p.catch) p.catch(function () { /* ignore */ });
+      }
+      return audio.ctx;
+    } catch (e) { return null; }
+  }
+
+  function tone(ctx, o) {
+    try {
+      var t0 = ctx.currentTime + (o.at || 0);
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      osc.type = o.type || 'sine';
+      osc.frequency.setValueAtTime(o.f0, t0);
+      if (o.f1) osc.frequency.exponentialRampToValueAtTime(Math.max(20, o.f1), t0 + o.dur);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(o.vol, t0 + (o.attack || 0.012));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + o.dur);
+      osc.connect(gain);
+      gain.connect(audio.master);
+      osc.start(t0);
+      osc.stop(t0 + o.dur + 0.04);
+    } catch (e) { /* audio is a nice-to-have */ }
+  }
+
+  function sfxTap() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    tone(ctx, { type: 'sine', f0: 1150, f1: 780, dur: 0.045, vol: 0.014, attack: 0.004 });
+  }
+
+  function sfxSlide() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    tone(ctx, { type: 'triangle', f0: 420, f1: 880, dur: 0.15, vol: 0.032, attack: 0.02 });
+    tone(ctx, { type: 'sine', f0: 880, f1: 1320, dur: 0.09, vol: 0.016, attack: 0.008, at: 0.035 });
+  }
+
+  function sfxBlocked() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    tone(ctx, { type: 'sine', f0: 170, f1: 78, dur: 0.16, vol: 0.07, attack: 0.006 });
+    tone(ctx, { type: 'square', f0: 110, f1: 68, dur: 0.08, vol: 0.014, attack: 0.004 });
+  }
+
+  function sfxCrack() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    try {
+      if (!audio.noise) {
+        var len = Math.floor(ctx.sampleRate * 0.1);
+        audio.noise = ctx.createBuffer(1, len, ctx.sampleRate);
+        var data = audio.noise.getChannelData(0);
+        for (var i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      }
+      var src = ctx.createBufferSource();
+      src.buffer = audio.noise;
+      var hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 1900;
+      var g = ctx.createGain();
+      var t0 = ctx.currentTime;
+      g.gain.setValueAtTime(0.045, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.085);
+      src.connect(hp); hp.connect(g); g.connect(audio.master);
+      src.start(t0); src.stop(t0 + 0.11);
+    } catch (e) { /* ignore */ }
+    tone(ctx, { type: 'triangle', f0: 2100, f1: 1500, dur: 0.06, vol: 0.02, attack: 0.004 });
+  }
+
+  function sfxWin() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    [523.25, 659.25, 783.99, 1046.5].forEach(function (f, i) {
+      tone(ctx, { type: 'triangle', f0: f, dur: 0.3, vol: 0.034, attack: 0.012, at: i * 0.09 });
+      tone(ctx, { type: 'sine', f0: f * 2, dur: 0.18, vol: 0.01, attack: 0.008, at: i * 0.09 });
+    });
+  }
+
+  function sfxToggle() {
+    var ctx = audioCtx();
+    if (!ctx) return;
+    tone(ctx, { type: 'sine', f0: 660, f1: 880, dur: 0.08, vol: 0.022, attack: 0.006 });
+  }
+
+  function renderSoundButton() {
+    var btn = $('btn-sound');
+    if (!btn) return;
+    btn.setAttribute('aria-label', soundOn ? 'Sound on — tap to mute' : 'Sound off — tap to unmute');
+    btn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    btn.classList.toggle('is-off', !soundOn);
+    var on = btn.querySelector('.icon-on');
+    var off = btn.querySelector('.icon-off');
+    // SVG elements don't reflect the `hidden` IDL property, so use attributes.
+    if (on) { if (soundOn) on.removeAttribute('hidden'); else on.setAttribute('hidden', ''); }
+    if (off) { if (soundOn) off.setAttribute('hidden', ''); else off.removeAttribute('hidden'); }
+  }
+
+  function toggleSound() {
+    soundOn = !soundOn;
+    v2Set('sound', soundOn);
+    renderSoundButton();
+    if (soundOn) sfxToggle();
+    showToast(soundOn ? 'Sound on' : 'Sound off');
   }
 
   /* ------------------------------- effects ----------------------------- */
@@ -805,9 +1106,9 @@
     }
     var anim = node.animate([
       { transform: 'translate(0px, 0px)', opacity: fromOpacity },
-      { transform: 'translate(' + (dx * 0.65) + 'px,' + (dy * 0.65) + 'px)', opacity: fromOpacity, offset: 0.6 },
+      { transform: 'translate(' + (dx * 0.52) + 'px,' + (dy * 0.52) + 'px)', opacity: fromOpacity, offset: 0.62 },
       { transform: 'translate(' + dx + 'px,' + dy + 'px)', opacity: 0 }
-    ], { duration: duration, delay: delay, easing: 'cubic-bezier(0.42, 0, 0.9, 0.55)', fill: 'forwards' });
+    ], { duration: duration, delay: delay, easing: 'cubic-bezier(0.52, 0, 0.9, 0.42)', fill: 'forwards' });
     anim.onfinish = function () { if (node.parentNode) node.parentNode.removeChild(node); };
   }
 
@@ -823,30 +1124,40 @@
     var flyer = drawArrow(arrow, m, 'q', opts);
     var ghostA = flyer.cloneNode(true);
     var ghostB = flyer.cloneNode(true);
+    ghostA.classList.add('trail');
+    ghostB.classList.add('trail');
     [flyer, ghostA, ghostB].forEach(function (g) {
       g.removeAttribute('data-id');
       g.removeAttribute('tabindex');
+      g.removeAttribute('role');
+      g.removeAttribute('aria-label');
       g.style.pointerEvents = 'none';
       svg.appendChild(g);
     });
-    slide(ghostB, dx, dy, 560, 0, 0.16);
-    slide(ghostA, dx, dy, 500, 0, 0.32);
-    slide(flyer, dx, dy, 430, 0, 1);
+    // Ease-in flights: the clones start together and lag slightly behind as a
+    // short fading coloured trail.
+    slide(ghostB, dx, dy, 470, 0, 0.14);
+    slide(ghostA, dx, dy, 450, 0, 0.3);
+    slide(flyer, dx, dy, 400, 0, 1);
 
     // Sparkle burst where the arrow used to sit.
     var cx = m.pad + (arrow.c + d[1] * (arrow.len - 1) / 2) * m.cell + m.cell / 2;
     var cy = m.pad + (arrow.r + d[0] * (arrow.len - 1) / 2) * m.cell + m.cell / 2;
     var colour = arrow.ice ? ICE_COLOUR : COLOURS[arrow.id % COLOURS.length];
     var burst = svgNode('g', { class: 'sparkles' });
-    for (var i = 0; i < 7; i++) {
-      var dot = svgNode('circle', { cx: cx, cy: cy, r: m.cell * 0.055, fill: colour });
+    for (var i = 0; i < 8; i++) {
+      var dot = svgNode('circle', {
+        cx: cx, cy: cy, r: (m.cell * (i % 2 ? 0.04 : 0.058)).toFixed(2),
+        fill: i % 2 ? '#ffffff' : colour
+      });
       burst.appendChild(dot);
-      var angle = (Math.PI * 2 * i) / 7 + 0.4;
-      var dist = m.cell * (0.42 + (i % 3) * 0.14);
+      var angle = (Math.PI * 2 * i) / 8 + 0.35;
+      var dist = m.cell * (0.42 + (i % 3) * 0.15);
       dot.animate([
-        { transform: 'translate(0px, 0px) scale(1)', opacity: 1 },
-        { transform: 'translate(' + Math.cos(angle) * dist + 'px,' + Math.sin(angle) * dist + 'px) scale(0.2)', opacity: 0 }
-      ], { duration: 470, delay: i * 12, easing: 'ease-out', fill: 'forwards' });
+        { transform: 'translate(0px, 0px) scale(1.2)', opacity: 1 },
+        { transform: 'translate(' + Math.cos(angle) * dist * 0.7 + 'px,' + Math.sin(angle) * dist * 0.7 + 'px) scale(0.8)', opacity: 0.9, offset: 0.55 },
+        { transform: 'translate(' + Math.cos(angle) * dist + 'px,' + Math.sin(angle) * dist + 'px) scale(0.1)', opacity: 0 }
+      ], { duration: 460, delay: (i % 3) * 20, easing: 'ease-out', fill: 'forwards' });
     }
     svg.appendChild(burst);
     setTimeout(function () { if (burst.parentNode) burst.parentNode.removeChild(burst); }, 900);
@@ -856,7 +1167,7 @@
     if (reduceMotion || !el.confetti) return;
     clear(el.confetti);
     var emojis = ['🟩', '🟦', '🟪', '🟨', '🟧', '✨', '⭐', '💠', '🏹', '❄️', '🟥'];
-    for (var i = 0; i < 50; i++) {
+    for (var i = 0; i < 60; i++) {
       var s = document.createElement('span');
       s.className = 'confetti-piece';
       s.textContent = emojis[i % emojis.length];
@@ -1027,6 +1338,8 @@
     var replay = $('btn-replay');
     var title = $('result-title');
 
+    if (next) next.classList.remove('is-pulse');
+
     if (title) title.textContent = isLevels ? 'Level complete!' : 'Board cleared!';
     if (sub) {
       sub.textContent = isLevels
@@ -1040,7 +1353,7 @@
         var star = document.createElement('span');
         star.className = 'star' + (i < result.stars ? '' : ' star--dim');
         star.style.setProperty('--i', i);
-        star.textContent = '⭐';
+        star.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2.4l3.05 6.2 6.85.98-4.95 4.82 1.17 6.82L12 18l-6.12 3.22 1.17-6.82L2.1 9.58l6.85-.98z"/></svg>';
         starsEl.appendChild(star);
       }
     }
@@ -1059,6 +1372,7 @@
       next.hidden = !isLevels;
       if (isLevels) {
         next.textContent = 'Next level →';
+        next.classList.add('is-pulse');
         next.onclick = function () {
           closeModal($('result-modal'));
           loadLevel(state.levelNum + 1);
@@ -1204,6 +1518,7 @@
     state.hintCount = 0;
     state.hintUsed = false;
     state.tapLog = [];
+    state.enterAnim = false;
   }
 
   function showBoardError() {
@@ -1227,11 +1542,14 @@
       state.puzzle = null;
     }
     if (!state.puzzle) { showBoardError(); render(); return; }
-    if (restoreProgress() && state.removed.size >= state.puzzle.arrows.length) {
+    var restored = restoreProgress();
+    if (restored && state.removed.size >= state.puzzle.arrows.length) {
       // A saved level that was already cleared: start it fresh instead.
       resetBoardState();
       v2Remove('level-progress');
+      restored = false;
     }
+    state.enterAnim = !restored;    // fresh boards pop their arrows in
     render();
   }
 
@@ -1249,9 +1567,12 @@
       state.puzzle = null;
     }
     if (!state.puzzle) { showBoardError(); render(); return; }
-    if (restoreProgress() && state.removed.size >= state.puzzle.arrows.length) {
+    var restoredDaily = restoreProgress();
+    if (restoredDaily && state.removed.size >= state.puzzle.arrows.length) {
       restartBoardSilently();
+      restoredDaily = false;
     }
+    state.enterAnim = !restoredDaily;
     render();
   }
 
@@ -1459,6 +1780,8 @@
     $('btn-hint').addEventListener('click', useHint);
     $('btn-restart').addEventListener('click', openRestartConfirm);
     $('btn-help').addEventListener('click', function () { openModal('help-modal'); });
+    var soundBtn = $('btn-sound');
+    if (soundBtn) soundBtn.addEventListener('click', toggleSound);
     $('btn-levels').addEventListener('click', openLevels);
     $('btn-stats').addEventListener('click', openStats);
     $('btn-archive').addEventListener('click', openArchive);
@@ -1547,6 +1870,7 @@
     }
 
     initParticles();
+    renderSoundButton();
     wire();
     setMode('levels');
     updateCountdown();
