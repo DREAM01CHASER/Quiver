@@ -18,6 +18,7 @@
   var DIRS = { U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1] };
   var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var gen = window.QuiverGen || null;
+  var auth = window.QuiverAuth || null;   // optional leaderboard API (auth.js)
 
   /* ------------------------------ elements ----------------------------- */
 
@@ -198,6 +199,18 @@
     counted: false,
     archive: false
   };
+
+  /* --------------------------- leaderboard state ----------------------- */
+
+  var LB_TTL = 60000;
+  var authUser = null;          // Supabase user for the saved player, or null
+  var authChecked = false;
+  var leaderboard = { cache: null, at: 0, seq: 0 };
+  var joinBusy = false;
+  var deleteBusy = false;
+  var playerEpoch = 0;
+  var downToastAt = 0;
+  var syncState = { inFlight: false, pending: false, timer: null, lastFailAt: 0, lastSent: null };
 
   /* -------------------------- colour helpers --------------------------- */
 
@@ -952,6 +965,7 @@
     if (state.mode === 'levels') {
       recordLevelWin();
       v2Remove('level-progress');
+      syncProgress(false);   // background leaderboard sync, never blocks the win
     } else {
       saveDailyResult();
       storeRemove(progressKey(state.dateKey));
@@ -1235,7 +1249,7 @@
     if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* ignore */ } }
   }
 
-  var MODAL_IDS = ['help-modal', 'stats-modal', 'levels-modal', 'archive-modal', 'result-modal', 'confirm-modal', 'tutorial'];
+  var MODAL_IDS = ['help-modal', 'stats-modal', 'leaderboard-modal', 'join-modal', 'delete-modal', 'levels-modal', 'archive-modal', 'result-modal', 'confirm-modal', 'tutorial'];
 
   function closeAllModals() {
     MODAL_IDS.forEach(function (id) {
@@ -1416,7 +1430,7 @@
 
   /* -------------------------------- stats ------------------------------ */
 
-  function openStats() {
+  function fillStats() {
     var s = getStats();
     var prog = getLevelProgress();
     var done = Object.keys(prog.stars).length;
@@ -1427,7 +1441,569 @@
     $('stat-stars').textContent = totalStars;
     $('stat-streak').textContent = s.streak;
     $('stat-best').textContent = s.best;
+  }
+
+  function openStats() {
+    fillStats();
     openModal('stats-modal');
+    refreshProfile();
+  }
+
+  /* ----------------------------- leaderboard --------------------------- */
+
+  function authEnabled() {
+    return !!(auth && typeof auth.enabled === 'function' && auth.enabled());
+  }
+
+  function getSavedPlayer() {
+    var p = v2Get('player', null);
+    if (p && typeof p === 'object' && typeof p.nickname === 'string' && p.nickname) {
+      return { nickname: p.nickname };
+    }
+    return null;
+  }
+
+  function savePlayer(nickname) { v2Set('player', { nickname: nickname }); }
+  function removeSavedPlayer() { v2Remove('player'); }
+
+  // Local level progress in the shape the leaderboard RPC expects.
+  function localTotals() {
+    var prog = getLevelProgress();
+    var stars = 0;
+    Object.keys(prog.stars).forEach(function (k) { stars += prog.stars[k]; });
+    return { level: prog.highest, stars: stars };
+  }
+
+  function notifyLeaderboardDown() {
+    var now = Date.now();
+    if (now - downToastAt < 4000) return;   // avoid double toasts from one action
+    downToastAt = now;
+    showToast('Leaderboard unavailable right now — keep playing!', null, null, 2600);
+  }
+
+  // Checks the saved Supabase session. No saved player => plain guest, no SDK load.
+  function refreshAuthState() {
+    var saved = getSavedPlayer();
+    if (!authEnabled() || !saved) {
+      authUser = null;
+      authChecked = true;
+      return Promise.resolve({ ok: true, user: null });
+    }
+    return auth.getSessionUser().then(function (res) {
+      authChecked = true;
+      if (!res || !res.ok) {
+        authUser = null;
+        if (res && res.reason === 'sdk') notifyLeaderboardDown();
+        return { ok: false, reason: res && res.reason, user: null };
+      }
+      authUser = res.user || null;
+      return res;
+    }).catch(function () {
+      authChecked = true;
+      authUser = null;
+      return { ok: false, reason: 'error', user: null };
+    });
+  }
+
+  function invalidateLeaderboard() {
+    leaderboard.cache = null;
+    leaderboard.at = 0;
+  }
+
+  function resetSync() {
+    if (syncState.timer) { clearTimeout(syncState.timer); syncState.timer = null; }
+    syncState.inFlight = false;
+    syncState.pending = false;
+    syncState.lastFailAt = 0;
+    syncState.lastSent = null;
+    playerEpoch += 1;
+  }
+
+  function scheduleSyncRetry(delay) {
+    if (syncState.timer) return;    // already retrying within the minute
+    syncState.timer = setTimeout(function () {
+      syncState.timer = null;
+      syncProgress(false);
+    }, Math.max(1000, delay || 60000));
+  }
+
+  // Background sync: fire-and-forget, at most one retry per minute after a failure.
+  function syncProgress(forceNow) {
+    if (!authEnabled() || !getSavedPlayer()) return;
+    var now = Date.now();
+    if (!forceNow && syncState.lastFailAt && now - syncState.lastFailAt < 60000) {
+      scheduleSyncRetry(60000 - (now - syncState.lastFailAt));
+      return;
+    }
+    if (syncState.inFlight) { syncState.pending = true; return; }
+    var totals = localTotals();
+    var prevLevel = syncState.lastSent ? syncState.lastSent.level : 0;
+    var prevStars = syncState.lastSent ? syncState.lastSent.stars : 0;
+    if (syncState.lastSent && totals.level <= prevLevel && totals.stars <= prevStars) return;
+    // Progress only goes up: never send lower than what this session already sent.
+    var sendLevel = Math.max(totals.level, prevLevel);
+    var sendStars = Math.max(totals.stars, prevStars);
+    syncState.inFlight = true;
+    syncState.pending = false;
+    if (syncState.timer) { clearTimeout(syncState.timer); syncState.timer = null; }
+    var epoch = playerEpoch;
+
+    function done(ok) {
+      if (epoch !== playerEpoch) return;   // player changed/removed mid-request
+      syncState.inFlight = false;
+      if (ok) {
+        syncState.lastSent = { level: sendLevel, stars: sendStars };
+        syncState.lastFailAt = 0;
+        invalidateLeaderboard();
+        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
+        if (!$('stats-modal').hidden) refreshProfile();
+        if (syncState.pending) {
+          syncState.pending = false;
+          syncProgress(false);
+        }
+      } else {
+        syncState.lastFailAt = Date.now();
+        syncState.pending = false;
+        scheduleSyncRetry(60000);
+      }
+    }
+
+    auth.getSessionUser().then(function (res) {
+      if (epoch !== playerEpoch) return;
+      if (!res || !res.ok) {
+        if (res && res.reason === 'sdk') notifyLeaderboardDown();
+        done(false);
+        return;
+      }
+      if (!res.user) {
+        // Saved nickname but no session: treat as guest ("Rejoin"); retry quietly later.
+        authUser = null;
+        done(false);
+        return;
+      }
+      authUser = res.user;
+      return auth.submitProgress(sendLevel, sendStars).then(function (r) {
+        done(!!(r && r.ok));
+      });
+    }).catch(function () { done(false); });
+  }
+
+  function renderProfileSection() {
+    var sec = $('profile-section');
+    if (!sec) return;
+    if (!authEnabled()) { sec.hidden = true; return; }
+    sec.hidden = false;
+    var saved = getSavedPlayer();
+    var asEl = $('profile-as');
+    var rankEl = $('profile-rank');
+    var del = $('btn-delete-profile');
+    var joinBtn = $('profile-join');
+    if (saved && authUser) {
+      asEl.textContent = 'Playing as ' + saved.nickname;
+      rankEl.textContent = 'Rank: …';
+      asEl.hidden = false;
+      rankEl.hidden = false;
+      del.hidden = false;
+      joinBtn.hidden = true;
+    } else if (saved) {
+      asEl.textContent = 'Playing as guest';
+      rankEl.textContent = 'Rejoin the leaderboard as ' + saved.nickname + '?';
+      asEl.hidden = false;
+      rankEl.hidden = false;
+      del.hidden = true;
+      joinBtn.hidden = false;
+      joinBtn.textContent = 'Rejoin';
+    } else {
+      asEl.textContent = 'Playing as guest';
+      rankEl.textContent = 'Join the leaderboard to see your rank.';
+      asEl.hidden = false;
+      rankEl.hidden = false;
+      del.hidden = true;
+      joinBtn.hidden = false;
+      joinBtn.textContent = 'Join the leaderboard';
+    }
+  }
+
+  function refreshProfile() {
+    if (!authEnabled()) { renderProfileSection(); return Promise.resolve(); }
+    renderProfileSection();
+    return refreshAuthState().then(function () {
+      renderProfileSection();
+      var saved = getSavedPlayer();
+      if (!saved || !authUser) return;
+      var rankEl = $('profile-rank');
+      return auth.fetchMyRank().then(function (res) {
+        var savedNow = getSavedPlayer();
+        if (!savedNow || savedNow.nickname !== saved.nickname || !authUser || !rankEl) return;
+        if (!res || !res.ok) {
+          if (res && res.code === 'sdk') notifyLeaderboardDown();
+          rankEl.textContent = 'Rank unavailable right now';
+          return;
+        }
+        if (!res.row) { rankEl.textContent = 'Not ranked yet'; return; }
+        rankEl.textContent = 'Rank #' + res.row.rank;
+      });
+    }).catch(function () {});
+  }
+
+  function lbRowEl(row, isMe, pinned) {
+    var div = document.createElement('div');
+    div.className = 'lb-row' + (isMe ? ' is-me' : '') + (pinned ? ' is-pinned' : '');
+    div.setAttribute('role', 'listitem');
+    if (row.rank !== undefined && row.rank !== null && row.rank !== '') div.setAttribute('data-rank', String(row.rank));
+    var rank = document.createElement('span');
+    rank.className = 'lb-rank';
+    rank.textContent = row.rank !== undefined && row.rank !== null && row.rank !== '' ? String(row.rank) : '—';
+    var name = document.createElement('span');
+    name.className = 'lb-name';
+    name.textContent = row.nickname || '';
+    if (isMe) {
+      var you = document.createElement('em');
+      you.className = 'lb-you';
+      you.textContent = 'You';
+      name.appendChild(you);
+    }
+    var level = document.createElement('span');
+    level.className = 'lb-level';
+    level.textContent = String(row.highest_level || 0);
+    var stars = document.createElement('span');
+    stars.className = 'lb-stars';
+    stars.textContent = String(row.total_stars || 0);
+    div.appendChild(rank);
+    div.appendChild(name);
+    div.appendChild(level);
+    div.appendChild(stars);
+    div.setAttribute('aria-label', 'Rank ' + (row.rank !== undefined && row.rank !== null ? row.rank : 'unranked') +
+      ', ' + (row.nickname || 'player') + ', level ' + (row.highest_level || 0) +
+      ', ' + (row.total_stars || 0) + ' stars' + (isMe ? ', you' : ''));
+    return div;
+  }
+
+  function lbMessage(text, isError) {
+    var list = $('lb-list');
+    var head = $('lb-head');
+    if (head) head.hidden = true;
+    if (!list) return;
+    clear(list);
+    var p = document.createElement('p');
+    p.className = 'lb-msg' + (isError ? ' lb-msg--error' : '');
+    p.textContent = text;
+    list.appendChild(p);
+  }
+
+  function lbSetBanner() {
+    var banner = $('lb-banner');
+    if (!banner) return;
+    if (!authEnabled()) { banner.hidden = true; return; }
+    var saved = getSavedPlayer();
+    if (saved && authUser) { banner.hidden = true; return; }
+    var text = $('lb-banner-text');
+    var btn = $('lb-join-btn');
+    banner.hidden = false;
+    if (saved) {
+      text.textContent = 'Rejoin the leaderboard as ' + saved.nickname;
+      btn.textContent = 'Rejoin';
+    } else {
+      text.textContent = 'Join the leaderboard';
+      btn.textContent = 'Join';
+    }
+  }
+
+  function lbRenderRows(rows, myRank, myRankError) {
+    var list = $('lb-list');
+    var head = $('lb-head');
+    var refresh = $('lb-refresh');
+    if (refresh) refresh.disabled = false;
+    if (!list) return;
+    clear(list);
+    if (head) head.hidden = !rows.length;
+    if (!rows.length) {
+      var empty = document.createElement('p');
+      empty.className = 'lb-msg';
+      empty.textContent = 'No players yet — be the first!';
+      list.appendChild(empty);
+    }
+    var saved = getSavedPlayer();
+    var active = !!(saved && authUser);
+    var myNick = active ? saved.nickname.toLowerCase() : '';
+    var foundMe = false;
+    rows.forEach(function (row) {
+      var isMe = !!myNick && String(row.nickname).toLowerCase() === myNick;
+      if (isMe) foundMe = true;
+      list.appendChild(lbRowEl(row, isMe, false));
+    });
+    if (!active || foundMe) return;
+    if (myRank && myRank.nickname) {
+      var note = document.createElement('p');
+      note.className = 'lb-pin-note';
+      note.textContent = 'Your rank';
+      list.appendChild(note);
+      list.appendChild(lbRowEl({
+        rank: myRank.rank,
+        nickname: myRank.nickname || saved.nickname,
+        highest_level: myRank.highest_level || 0,
+        total_stars: myRank.total_stars || 0
+      }, true, true));
+    } else if (myRankError) {
+      var errNote = document.createElement('p');
+      errNote.className = 'lb-note';
+      errNote.textContent = 'Couldn’t load your rank right now.';
+      list.appendChild(errNote);
+    }
+  }
+
+  function renderLeaderboardComingSoon() {
+    var banner = $('lb-banner');
+    var refresh = $('lb-refresh');
+    var sub = $('lb-sub');
+    if (banner) banner.hidden = true;
+    if (refresh) refresh.hidden = true;
+    if (sub) sub.hidden = true;
+    lbMessage('Leaderboard coming soon', false);
+  }
+
+  function renderLeaderboardLoading() {
+    var refresh = $('lb-refresh');
+    var sub = $('lb-sub');
+    if (refresh) { refresh.hidden = false; refresh.disabled = true; }
+    if (sub) {
+      sub.hidden = false;
+      sub.textContent = 'Best levels and stars from QUIVER players';
+    }
+    lbMessage('Loading…', false);
+  }
+
+  function renderLeaderboardError() {
+    var refresh = $('lb-refresh');
+    if (refresh) { refresh.hidden = false; refresh.disabled = false; }
+    lbMessage('Could not load leaderboard. Try again.', true);
+  }
+
+  function loadLeaderboard(force) {
+    if (!authEnabled()) { renderLeaderboardComingSoon(); return; }
+    var seq = ++leaderboard.seq;
+    var refresh = $('lb-refresh');
+    if (refresh) refresh.hidden = false;
+    lbSetBanner();
+    var now = Date.now();
+    if (!force && leaderboard.cache && now - leaderboard.at < LB_TTL) {
+      if (refresh) refresh.disabled = false;
+      lbRenderRows(leaderboard.cache.rows, leaderboard.cache.myRank, leaderboard.cache.myRankError);
+      return;
+    }
+    renderLeaderboardLoading();
+    refreshAuthState().then(function (st) {
+      if (seq !== leaderboard.seq) return;
+      lbSetBanner();
+      if (st && st.ok === false && st.reason === 'sdk') {
+        renderLeaderboardError();
+        return;
+      }
+      return auth.fetchLeaderboard(50).then(function (res) {
+        if (seq !== leaderboard.seq) return;
+        if (!res || !res.ok) {
+          if (res && res.code === 'sdk') notifyLeaderboardDown();
+          renderLeaderboardError();
+          return;
+        }
+        var rows = res.rows || [];
+        var saved = getSavedPlayer();
+        var active = !!(saved && authUser);
+        var myNick = active ? saved.nickname.toLowerCase() : '';
+        var inTop = !!myNick && rows.some(function (r) {
+          return String(r.nickname).toLowerCase() === myNick;
+        });
+        var needRank = !!(active && !inTop);
+        var rankPromise = needRank ? auth.fetchMyRank() : Promise.resolve({ ok: true, row: null });
+        return rankPromise.then(function (rankRes) {
+          if (seq !== leaderboard.seq) return;
+          var myRank = null;
+          var myRankError = false;
+          if (needRank) {
+            if (rankRes && rankRes.ok) myRank = rankRes.row;
+            else {
+              myRankError = true;
+              if (rankRes && rankRes.code === 'sdk') notifyLeaderboardDown();
+            }
+          }
+          leaderboard.cache = { rows: rows, myRank: myRank, myRankError: myRankError };
+          leaderboard.at = Date.now();
+          lbRenderRows(rows, myRank, myRankError);
+        });
+      });
+    }).catch(function () {
+      if (seq !== leaderboard.seq) return;
+      renderLeaderboardError();
+    });
+  }
+
+  function openLeaderboard() {
+    openModal('leaderboard-modal');
+    if (!authEnabled()) { renderLeaderboardComingSoon(); return; }
+    loadLeaderboard(false);
+  }
+
+  function setJoinError(message) {
+    var err = $('join-error');
+    if (!err) return;
+    if (message) {
+      err.textContent = message;
+      err.hidden = false;
+    } else {
+      err.textContent = '';
+      err.hidden = true;
+    }
+  }
+
+  function updateJoinState() {
+    var input = $('join-nickname');
+    var hint = $('join-nickname-hint');
+    var terms = $('join-terms');
+    var btn = $('join-submit');
+    if (!input || !hint || !terms || !btn) return null;
+    var raw = input.value;
+    var v = (auth && typeof auth.validateNickname === 'function')
+      ? auth.validateNickname(raw)
+      : { ok: false, message: 'Leaderboard unavailable' };
+    input.setAttribute('aria-invalid', raw.trim() && !v.ok ? 'true' : 'false');
+    if (!raw.trim()) {
+      hint.textContent = '3–16 characters: letters, digits, underscore and single spaces.';
+      hint.className = 'field-hint';
+    } else if (!v.ok) {
+      hint.textContent = v.message;
+      hint.className = 'field-hint is-error';
+    } else {
+      hint.textContent = 'Looks good — your name cannot be changed later.';
+      hint.className = 'field-hint is-ok';
+    }
+    btn.disabled = !(v.ok && terms.checked && !joinBusy);
+    return v;
+  }
+
+  function openJoin(prefill) {
+    if (!authEnabled()) return;
+    joinBusy = false;
+    var input = $('join-nickname');
+    var terms = $('join-terms');
+    var btn = $('join-submit');
+    if (!input || !terms || !btn) return;
+    input.value = typeof prefill === 'string' ? prefill : '';
+    terms.checked = false;
+    btn.textContent = 'Join';
+    setJoinError('');
+    updateJoinState();
+    openModal('join-modal');
+    try { input.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function submitJoin() {
+    if (joinBusy || !authEnabled()) return;
+    var v = updateJoinState();
+    var terms = $('join-terms');
+    if (!v || !v.ok || !terms || !terms.checked) return;
+    if (getSavedPlayer() && authUser) {
+      closeModal($('join-modal'));
+      showToast('You’re already on the leaderboard');
+      return;
+    }
+    var savedBefore = getSavedPlayer();
+    joinBusy = true;
+    setJoinError('');
+    var btn = $('join-submit');
+    btn.disabled = true;
+    btn.textContent = 'Joining…';
+    auth.joinNickname(v.name, { fresh: !savedBefore }).then(function (res) {
+      joinBusy = false;
+      btn.textContent = 'Join';
+      if (res && res.ok) {
+        savePlayer(res.nickname || v.name);
+        authUser = res.user || null;
+        authChecked = true;
+        resetSync();
+        invalidateLeaderboard();
+        closeModal($('join-modal'));
+        var nick = res.nickname || v.name;
+        showToast('You’re on the leaderboard as ' + nick);
+        renderProfileSection();
+        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
+        syncProgress(true);   // immediately send local level + stars
+        if (!$('stats-modal').hidden) refreshProfile();
+      } else {
+        var code = res && res.code;
+        var msg = code === 'taken' ? 'That name is taken, try another'
+          : code === 'invalid' ? (res.message || 'Please choose a different name')
+          : code === 'sdk' ? 'Could not load the leaderboard. Check your connection and try again.'
+          : 'Could not join right now. Try again.';
+        if (code === 'sdk') notifyLeaderboardDown();
+        setJoinError(msg);
+        updateJoinState();
+        if (!$('leaderboard-modal').hidden) lbSetBanner();
+      }
+    }).catch(function () {
+      joinBusy = false;
+      btn.textContent = 'Join';
+      setJoinError('Could not join right now. Try again.');
+      updateJoinState();
+    });
+  }
+
+  function openDeleteConfirm() {
+    if (!getSavedPlayer() || !authEnabled()) return;
+    deleteBusy = false;
+    var btn = $('btn-delete-yes');
+    if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
+    openModal('delete-modal');
+  }
+
+  function confirmDeleteProfile() {
+    if (deleteBusy || !authEnabled()) return;
+    deleteBusy = true;
+    var btn = $('btn-delete-yes');
+    if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
+    auth.deleteProfile().then(function (res) {
+      deleteBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
+      if (res && res.ok) {
+        removeSavedPlayer();
+        authUser = null;
+        authChecked = true;
+        resetSync();
+        invalidateLeaderboard();
+        closeModal($('delete-modal'));
+        showToast('Leaderboard profile deleted');
+        renderProfileSection();
+        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
+      } else {
+        var msg = res && res.code === 'sdk'
+          ? 'Could not load the leaderboard. Check your connection and try again.'
+          : 'Could not delete your profile right now. Try again.';
+        if (res && res.code === 'sdk') notifyLeaderboardDown();
+        showToast(msg);
+      }
+    }).catch(function () {
+      deleteBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
+      showToast('Could not delete your profile right now. Try again.');
+    });
+  }
+
+  function initNotice() {
+    var bar = $('storage-notice');
+    if (!bar) return;
+    if (v2Get('noticeSeen', false)) {
+      bar.hidden = true;
+      document.body.classList.remove('has-notice');
+      return;
+    }
+    bar.hidden = false;
+    document.body.classList.add('has-notice');
+  }
+
+  function dismissNotice() {
+    v2Set('noticeSeen', true);
+    var bar = $('storage-notice');
+    if (bar) bar.hidden = true;
+    document.body.classList.remove('has-notice');
   }
 
   /* ------------------------------ levels map --------------------------- */
@@ -1783,10 +2359,71 @@
     var soundBtn = $('btn-sound');
     if (soundBtn) soundBtn.addEventListener('click', toggleSound);
     $('btn-levels').addEventListener('click', openLevels);
+    $('btn-leaderboard').addEventListener('click', openLeaderboard);
     $('btn-stats').addEventListener('click', openStats);
     $('btn-archive').addEventListener('click', openArchive);
     $('btn-today').addEventListener('click', backToToday);
     $('btn-share').addEventListener('click', shareResult);
+
+    var lbRefresh = $('lb-refresh');
+    if (lbRefresh) lbRefresh.addEventListener('click', function () { loadLeaderboard(true); });
+    var lbJoin = $('lb-join-btn');
+    if (lbJoin) lbJoin.addEventListener('click', function () {
+      var saved = getSavedPlayer();
+      openJoin(saved && !authUser ? saved.nickname : '');
+    });
+    var joinInput = $('join-nickname');
+    if (joinInput) joinInput.addEventListener('input', function () {
+      setJoinError('');
+      updateJoinState();
+    });
+    var joinTerms = $('join-terms');
+    if (joinTerms) joinTerms.addEventListener('change', function () {
+      updateJoinState();
+    });
+    var joinSubmit = $('join-submit');
+    if (joinSubmit) joinSubmit.addEventListener('click', submitJoin);
+    var joinLinks = document.querySelectorAll('#join-modal a');
+    Array.prototype.slice.call(joinLinks).forEach(function (a) {
+      a.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
+    var profileJoin = $('profile-join');
+    if (profileJoin) profileJoin.addEventListener('click', function () {
+      var saved = getSavedPlayer();
+      openJoin(saved && !authUser ? saved.nickname : '');
+    });
+    var deleteProfile = $('btn-delete-profile');
+    if (deleteProfile) deleteProfile.addEventListener('click', openDeleteConfirm);
+    var deleteYes = $('btn-delete-yes');
+    if (deleteYes) deleteYes.addEventListener('click', confirmDeleteProfile);
+    var noticeOk = $('notice-ok');
+    if (noticeOk) noticeOk.addEventListener('click', dismissNotice);
+
+    // Two tabs: keep state in sync when another tab changes storage.
+    window.addEventListener('storage', function (event) {
+      if (!event || !event.key) return;
+      if (event.key === PREFIX2 + 'noticeSeen' && event.newValue) {
+        var bar = $('storage-notice');
+        if (bar) bar.hidden = true;
+        document.body.classList.remove('has-notice');
+        return;
+      }
+      if (event.key === PREFIX2 + 'levels') {
+        if (!$('stats-modal').hidden) fillStats();
+        invalidateLeaderboard();
+        return;
+      }
+      if (event.key !== PREFIX2 + 'player') return;
+      authUser = null;
+      authChecked = false;
+      invalidateLeaderboard();
+      if (!$('join-modal').hidden && getSavedPlayer()) {
+        closeModal($('join-modal'));
+        showToast('You’re on the leaderboard as ' + getSavedPlayer().nickname);
+      }
+      if (!$('leaderboard-modal').hidden) loadLeaderboard(false);
+      if (!$('stats-modal').hidden) refreshProfile();
+    });
     $('btn-replay-tutorial').addEventListener('click', function () {
       closeModal($('help-modal'));
       startTutorial();
@@ -1870,9 +2507,11 @@
     }
 
     initParticles();
+    initNotice();
     renderSoundButton();
     wire();
     setMode('levels');
+    if (authEnabled() && getSavedPlayer()) syncProgress(false);
     updateCountdown();
     setInterval(tickDay, 60000);
     setInterval(function () {

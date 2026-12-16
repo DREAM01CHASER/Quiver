@@ -56,7 +56,10 @@ node check-generator.js
 | index.html | The page (header, tabs, board, modals) |
 | style.css | Dark navy theme, layout and animations |
 | generator.js | Seeded puzzle generators (pure code, works in the browser and in Node): `generatePuzzle(dateKey, level)` for Daily and `generateLevel(n)` for Levels, plus the difficulty table `LEVEL_TIERS` |
-| app.js | Game state, rendering, input, storage, tutorial, sharing |
+| app.js | Game state, rendering, input, storage, tutorial, sharing, leaderboard UI + background sync |
+| config.js | Public settings: `SUPABASE_URL` + `SUPABASE_ANON_KEY` (left empty → the leaderboard shows "Leaderboard coming soon" and nothing external loads) |
+| auth.js | All Supabase code: lazy pinned `@supabase/supabase-js@2.45.4` loader, nickname validation + blocklist, anonymous join, progress sync, leaderboard reads and profile delete |
+| terms.html, privacy.html | Short Terms of Use and Privacy Policy pages linked from the game footer and Join form |
 | check-generator.js | Tests: Daily 400 days × 3 levels + Levels 1–300, determinism, solvability, counts, depth |
 | AGENTS.md, SPEC.md, TASKS.md | Instructions and notes for the AI coding tools |
 | views.js | Legacy from the previous game — unused, kept only for history |
@@ -64,10 +67,11 @@ node check-generator.js
 ## Notes
 - **Levels** progress lives in `localStorage` under `quiver:v2:levels` (`{ highest, stars: { "1": 3, ... } }`), and the in-progress level board under `quiver:v2:level-progress` (so a refresh resumes mid-level).
 - **Daily** keeps the original `quiver:v1:` keys (`results`, `stats`, `progress:<date>:medium`, `seenTutorial`), so saves from the three-board version still load: old Daily streaks, best streak and Medium results carry over.
+- **Leaderboard** is optional. `quiver:v2:player` stores only `{ nickname }` and `quiver:v2:noticeSeen` remembers the first-visit storage notice. Paste your Supabase project URL and **anon** key into `config.js` to turn it on (never a `service_role` or secret key). Guests can view the Top players list; joining uses Supabase anonymous auth and asks for age 13+. Delete your profile any time from Stats. When unconfigured, offline or the database is down, the game plays exactly as before.
 - Every storage call is wrapped in `try/catch`, so the game still works with storage blocked.
 - Keyboard: `U` undo, `H` hint, `R` restart, `Esc` closes dialogs.
 - Animations respect `prefers-reduced-motion`.
-- No external images, fonts, CDNs, analytics or API calls. Emoji and inline SVG only.
+- No external images, fonts, analytics or ads. Emoji and inline SVG only. The one allowed external script is the pinned Supabase JS library, loaded by `auth.js` only when the leaderboard needs it.
 
 ## Credits
 Built by <your name> for Meltdown Hacks. Code written with help from AI coding tools. Hosted on Cloudflare Pages.

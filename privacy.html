@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f1226">
+  <title>Privacy Policy — QUIVER</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: #0f1226;
+      color: #eef2ff;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.55;
+    }
+    main { max-width: 680px; margin: 0 auto; }
+    a { color: #4de3b0; }
+    h1 { margin: 0 0 4px; font-size: 1.6rem; letter-spacing: 0.05em; }
+    .updated { margin: 0 0 22px; color: #9aa6cc; font-size: 0.8rem; }
+    h2 { margin: 24px 0 6px; font-size: 1.05rem; color: #eafff8; }
+    p, li { font-size: 0.92rem; color: #dbe3ff; }
+    ul { padding-left: 20px; }
+    code { font-size: 0.82rem; color: #bfe9ff; }
+    .card {
+      margin-top: 20px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.045);
+      font-size: 0.86rem;
+      color: #cdd7f5;
+    }
+    .back { display: inline-block; margin-top: 24px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>QUIVER — Privacy Policy</h1>
+    <p class="updated">Last updated: 16 December 2026</p>
+
+    <p>QUIVER is a free browser puzzle game. Short version: no ads, no tracking, no analytics, no cookies set by our code, and no personal details are needed to play.</p>
+
+    <h2>1. What is saved in your browser</h2>
+    <p>To keep your puzzle progress and settings, QUIVER uses your browser's <code>localStorage</code> (never cookies set by our code). This includes:</p>
+    <ul>
+      <li>Your puzzle progress, stars, hints, daily results, streaks and tutorial state.</li>
+      <li>Your sound preference and whether you have seen the storage notice.</li>
+      <li>If you join the leaderboard: your nickname in <code>quiver:v2:player</code>, plus a Supabase sign-in session token so this browser stays signed in as the same anonymous player.</li>
+    </ul>
+    <p>This data stays on your device unless you choose to join the leaderboard.</p>
+
+    <h2>2. Optional leaderboard</h2>
+    <p>Joining the leaderboard is optional and requires you to be 13 or older, accept the Terms and choose a nickname. If you join, we send and store only:</p>
+    <ul>
+      <li>A random anonymous Supabase user ID (no email, password or social login).</li>
+      <li>Your public nickname, highest level completed and total stars.</li>
+      <li>The time you accepted the Terms (<code>accepted_terms_at</code>) and when your row was last updated (<code>updated_at</code>).</li>
+    </ul>
+    <p>Your nickname, highest level and total stars are shown publicly on the Top players leaderboard. Do not use your real name or personal details as your nickname.</p>
+    <p>The leaderboard is hosted by <a href="https://supabase.com/" target="_blank" rel="noopener noreferrer">Supabase</a>, which stores this data on our behalf. When you join or sign in, Supabase receives your IP address and basic request information as any web host does. We do not sell or share your data, and we do not use tracking or advertising services.</p>
+
+    <h2>3. External script</h2>
+    <p>The game normally loads no external resources. Only when you open the leaderboard, tap Join, or a saved leaderboard player is detected, it loads the Supabase JavaScript library from the jsDelivr CDN (a pinned version). That request shares your IP address with the CDN as a normal content delivery request.</p>
+
+    <h2>4. Deleting your data</h2>
+    <ul>
+      <li><b>Leaderboard profile:</b> open Stats → Leaderboard profile → “Delete my leaderboard profile”. This deletes your leaderboard row, signs you out and removes your saved nickname. Your local game progress stays on the device.</li>
+      <li><b>Local data:</b> clear your browser's site data for QUIVER. You will be treated as a new guest.</li>
+    </ul>
+
+    <h2>5. Children</h2>
+    <p>QUIVER does not require any account to play. The optional leaderboard is only for players aged 13 or older, and the Join form asks you to confirm this.</p>
+
+    <h2>6. Contact</h2>
+    <p>Privacy questions or requests? Email <a href="mailto:colabwithsuccess@gmail.com">colabwithsuccess@gmail.com</a>.</p>
+
+    <h2>7. Changes</h2>
+    <p>If this policy changes, we will update the date at the top of this page. See also the <a href="terms.html" target="_blank" rel="noopener">Terms of Use</a>.</p>
+
+    <div class="card">No ads. No analytics. No tracking. No cookies set by our code. Just the puzzle, stored in your browser.</div>
+
+    <a class="back" href="index.html">← Back to QUIVER</a>
+  </main>
+</body>
+</html>
