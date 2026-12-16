@@ -68,6 +68,10 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - [ ] 5.15 Commit and push
 
 ## Handoff notes (newest first — each AI tool adds 2–3 lines here at the end of a session)
+- 2026-12-16 (branch `levels`, NOT merged into main): endless Levels mode is now the default, with Daily as an optional tab. `generator.js` adds `generateLevel(n)` + `LEVEL_TIERS` (deterministic per level, 9 shapes incl. new any-size masks, exact arrows/ice per tier, depth floor); `check-generator.js` now also checks levels 1–300. UI: `[ LEVELS ] [ DAILY ]` tabs, 🗺 level map, result sheet with focused “Next level →” + Replay + Share, 5-stat stats modal, Daily-only 📅 archive.
+- Storage: Levels → `quiver:v2:levels` (`{ highest, stars }`) + `quiver:v2:level-progress`; Daily reuses the old `quiver:v1:` keys with the Medium board, so old saves/streaks/streak logic still work. Hints: unlimited on Levels 1–10, then 3 per level; Daily = 3.
+- Verified: `node check-generator.js` passes (Daily 400 days × 3 + Levels 1–300); jsdom play-throughs pass (levels, daily, archive, reload mid-level, old saves); headless Edge real-click playthrough solves LEVELS 1, 2, 3, 10, 11 (1 ice) and 40 (2 ice) + Daily hint, 360×640 and 1280×860, no overflow, zero console errors.
+- Next: merge `levels` into `quiver`/`main` after hand-testing on a real phone; SPEC.md still describes the 3-board day and needs updating if this mode is kept.
 - 2026-12-13 (QUIVER stage 2, branch `quiver`): the full game is built on top of the stage-1 generator — tap-to-fly-off with trail and sparkles, blocked bump + red flash + buzz + toast, ice crack then fire, undo (history stack), 3 hints on Medium/Hard, restart confirm, combo bubble, win pulse + 50 emoji confetti + result sheet with stars, share text, stats, archive, countdown, first-visit 3-arrow tutorial (replayable from ❓), per-board progress saved under `quiver:v1:progress:<dateKey>:<level>`, level unlock, and a once-a-minute date-change toast.
 - Verified: `node check-generator.js` passes (400 days × 3 levels). A jsdom play-through of the real page passes 68/68 checks (tutorial, blocked tap, ice, undo, restart, refresh mid-board, win/stars/share, unlock, archive, stats, storage blocked). Headless Edge at 360×640 and 1280×860: no horizontal scroll, board 336 px / 520 px, zero console errors.
 - Next: hand-test on a real phone, then Cloudflare Pages (still not deployed — `core-temp.pages.dev` does not resolve). `app.js` is now ~1400 lines, well over the ~500 line rule; splitting it (e.g. `ui.js`) needs a decision.
@@ -79,8 +83,9 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - Next: push to GitHub + Cloudflare (nothing is committed — there is no git repo here), hand-test on a real 360px phone, then 3.7–3.8 and Phase 4.
 
 ## Known issues
-- `app.js` is ~1400 lines (the "about 500" rule). Everything is in one state object and one render pass, but splitting it would need a decision on a new file name.
+- `app.js` is ~1560 lines (the "about 500" rule) and `generator.js` ~890: everything is in one state object and one render pass, but splitting them would need a decision on a new file name.
 - The 360 px layout is verified in headless Edge (no horizontal scroll, tap targets ≥44 px); it has not been checked on a real phone yet.
+- SPEC.md still describes the old 3-board Daily (Easy/Medium/Hard); the `levels` branch replaces it in the UI with Levels + one Daily (old Easy/Hard results are kept in storage but hidden).
 - Stage-1 Core Temp storage keys (`coretemp:v1:*`) and `views.js` are unused leftovers.
 - `core-temp.pages.dev` does not resolve yet: the Cloudflare Pages project still has to be created and pointed at this repo.
 

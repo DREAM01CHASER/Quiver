@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1226">
-  <meta name="description" content="QUIVER — a free daily arrow puzzle. Slide every arrow off the board, inside a new shape every day.">
-  <title>QUIVER — Daily Arrow Puzzle</title>
+  <meta name="description" content="QUIVER — a free arrow puzzle with endless levels and a new daily board. Slide every arrow off the board, inside a new shape every time.">
+  <title>QUIVER — Endless Levels & Daily Arrow Puzzle</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1226'/%3E%3Cpath d='M8 24 L24 8 M24 8 h-9 M24 8 v9' stroke='%234de3b0' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -26,16 +26,16 @@
         <span class="puzzle-no" id="puzzle-no">#1</span>
       </div>
       <div class="tools">
-        <button class="tool" id="btn-help" aria-label="How to play"><span aria-hidden="true">❓</span><small>Help</small></button>
+        <button class="tool" id="btn-levels" aria-label="Level map"><span aria-hidden="true">🗺</span><small>Levels</small></button>
         <button class="tool" id="btn-stats" aria-label="Your stats"><span aria-hidden="true">📊</span><small>Stats</small></button>
-        <button class="tool" id="btn-archive" aria-label="Puzzle archive"><span aria-hidden="true">📅</span><small>Archive</small></button>
+        <button class="tool" id="btn-help" aria-label="How to play"><span aria-hidden="true">❓</span><small>Help</small></button>
       </div>
     </header>
 
-    <div class="tabs" role="tablist" aria-label="Difficulty">
-      <button class="tab is-active" id="tab-easy" data-level="easy" role="tab" aria-selected="true">EASY</button>
-      <button class="tab" id="tab-medium" data-level="medium" role="tab" aria-selected="false">MEDIUM</button>
-      <button class="tab" id="tab-hard" data-level="hard" role="tab" aria-selected="false">HARD</button>
+    <div class="tabs" role="tablist" aria-label="Game mode">
+      <button class="tab is-active" id="tab-levels" data-mode="levels" role="tab" aria-selected="true">LEVELS</button>
+      <button class="tab" id="tab-daily" data-mode="daily" role="tab" aria-selected="false">DAILY</button>
+      <button class="tab tab--icon" id="btn-archive" type="button" aria-label="Daily archive" hidden>📅</button>
     </div>
 
     <div class="archive-bar" id="archive-bar" hidden>
@@ -80,7 +80,7 @@
         <li><span class="help-emoji" aria-hidden="true">🏹</span><span>Tap a free arrow and it slides off the board the way it points.</span></li>
         <li><span class="help-emoji" aria-hidden="true">🧱</span><span>Blocked? It bumps and flashes red. Free the arrow ahead of it first.</span></li>
         <li><span class="help-emoji" aria-hidden="true">❄️</span><span>Ice arrows (pale blue) crack on the first tap and fly on the second.</span></li>
-        <li><span class="help-emoji" aria-hidden="true">⚡</span><span>Clear arrows within 1.5s of each other to build a combo. Just for fun.</span></li>
+        <li><span class="help-emoji" aria-hidden="true">🗺</span><span><b>Levels</b> never run out — keep going and collect stars. <b>Daily</b> is one new board a day.</span></li>
       </ul>
       <p class="help-stars">⭐ 0–1 mistakes = ⭐⭐⭐ · 2–3 = ⭐⭐ · 4+ = ⭐</p>
       <p class="help-keys">Keys: U undo · H hint · R restart</p>
@@ -97,12 +97,23 @@
       <button class="modal-x" data-close aria-label="Close">✕</button>
       <h2 id="stats-title">Your stats</h2>
       <div class="stat-grid">
-        <div class="stat"><b id="stat-played">0</b><span>Played</span></div>
-        <div class="stat"><b id="stat-solved">0</b><span>Solved</span></div>
-        <div class="stat"><b id="stat-streak">0</b><span>Streak</span></div>
-        <div class="stat"><b id="stat-best">0</b><span>Best</span></div>
+        <div class="stat"><b id="stat-levels">0</b><span>Levels done</span></div>
+        <div class="stat"><b id="stat-highest">1</b><span>Highest level</span></div>
+        <div class="stat"><b id="stat-stars">0</b><span>Total stars</span></div>
+        <div class="stat"><b id="stat-streak">0</b><span>Daily streak</span></div>
+        <div class="stat stat--wide"><b id="stat-best">0</b><span>Best streak</span></div>
       </div>
-      <p class="stat-avg">Average stars: <b id="stat-avg">—</b></p>
+      <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
+    </section>
+  </div>
+
+  <!-- Levels map -->
+  <div class="overlay" id="levels-modal" hidden>
+    <section class="modal modal--tall" role="dialog" aria-modal="true" aria-labelledby="levels-title">
+      <button class="modal-x" data-close aria-label="Close">✕</button>
+      <h2 id="levels-title">Levels</h2>
+      <p class="modal-sub" id="levels-sub">Everyone gets the same board for every level · tap a number to play</p>
+      <div class="level-grid" id="level-grid"></div>
       <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
     </section>
   </div>
@@ -111,8 +122,8 @@
   <div class="overlay" id="archive-modal" hidden>
     <section class="modal modal--tall" role="dialog" aria-modal="true" aria-labelledby="archive-title">
       <button class="modal-x" data-close aria-label="Close">✕</button>
-      <h2 id="archive-title">Archive</h2>
-      <p class="modal-sub">Every puzzle since launch · newest first</p>
+      <h2 id="archive-title">Daily archive</h2>
+      <p class="modal-sub">Every Daily since launch · newest first</p>
       <div class="archive-list" id="archive-list"></div>
       <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
     </section>
@@ -121,17 +132,19 @@
   <!-- Result -->
   <div class="overlay overlay--sheet" id="result-modal" hidden>
     <section class="modal modal--sheet" role="dialog" aria-modal="true" aria-labelledby="result-title">
+      <button class="modal-x" data-close aria-label="Close">✕</button>
       <div class="complete-banner" id="complete-banner" hidden>Quiver complete! 🏹</div>
       <h2 id="result-title">Board cleared!</h2>
       <p class="result-sub" id="result-sub"></p>
       <div class="stars" id="result-stars" aria-label="Star rating"></div>
       <p class="result-detail" id="result-detail"></p>
-      <div class="modal-actions">
-        <button class="btn" id="btn-next" type="button" hidden>Next →</button>
+      <div class="modal-actions modal-actions--result">
+        <button class="btn btn--wide" id="btn-next" type="button" hidden>Next level →</button>
+        <button class="btn btn--ghost" id="btn-replay" type="button" hidden>Replay</button>
         <button class="btn btn--ghost" id="btn-share" type="button">Share</button>
         <button class="btn btn--ghost" data-close type="button">Close</button>
       </div>
-      <p class="countdown-line">Next puzzle in <b id="countdown">00:00:00</b></p>
+      <p class="countdown-line" id="countdown-line">Next puzzle in <b id="countdown">00:00:00</b></p>
     </section>
   </div>
 

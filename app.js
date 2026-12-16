@@ -6,12 +6,13 @@
   'use strict';
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
-  var PREFIX = 'quiver:v1:';
-  var LEVELS = ['easy', 'medium', 'hard'];
-  var LABEL = { easy: 'Easy', medium: 'Medium', hard: 'Hard' };
+  var PREFIX = 'quiver:v1:';      // daily results, stats, tutorial, progress
+  var PREFIX2 = 'quiver:v2:';     // levels progress + in-progress level board
+  var MODES = ['levels', 'daily'];
+  var DAILY_LEVEL = 'medium';     // the Daily uses the old Medium board
+  var DAILY_HINTS = 3;
   var COLOURS = ['#ff6b6b', '#ffb84d', '#4de3b0', '#4dc4ff', '#a78bfa', '#ff7ad9'];
   var ICE_COLOUR = '#bfeaff';
-  var HINTS = { easy: Infinity, medium: 3, hard: 3 };
   var CELL = 64;
   var PAD = 28;
   var DIRS = { U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1] };
@@ -25,11 +26,11 @@
   var el = {
     board: $('board'), badge: $('board-badge'), puzzleNo: $('puzzle-no'),
     shape: $('shape-label'), arrowsLeft: $('arrows-left'), mistakes: $('mistakes'), combo: $('combo'),
-    tabs: $('tab-easy').parentNode, dayNote: $('day-note'),
+    tabs: $('tab-levels').parentNode, dayNote: $('day-note'),
     archiveBar: $('archive-bar'), archiveLabel: $('archive-label'),
     hintLabel: $('hint-label'), undo: $('btn-undo'), hint: $('btn-hint'),
     toast: $('toast'), toastText: $('toast-text'), toastAction: $('toast-action'),
-    confetti: $('confetti'), countdown: $('countdown')
+    confetti: $('confetti'), countdown: $('countdown'), countdownLine: $('countdown-line')
   };
 
   /* ------------------------------ helpers ------------------------------ */
@@ -64,20 +65,29 @@
 
   /* ------------------------------ storage ------------------------------ */
 
-  function storeGet(key, fallback) {
+  // Every localStorage read/write goes through these, inside try/catch.
+  function rawGet(prefix, key, fallback) {
     try {
-      var raw = window.localStorage.getItem(PREFIX + key);
+      var raw = window.localStorage.getItem(prefix + key);
       return raw === null ? fallback : JSON.parse(raw);
     } catch (e) { return fallback; }
   }
 
-  function storeSet(key, value) {
-    try { window.localStorage.setItem(PREFIX + key, JSON.stringify(value)); } catch (e) { /* private mode */ }
+  function rawSet(prefix, key, value) {
+    try { window.localStorage.setItem(prefix + key, JSON.stringify(value)); } catch (e) { /* private mode */ }
   }
 
-  function storeRemove(key) {
-    try { window.localStorage.removeItem(PREFIX + key); } catch (e) { /* ignore */ }
+  function rawRemove(prefix, key) {
+    try { window.localStorage.removeItem(prefix + key); } catch (e) { /* ignore */ }
   }
+
+  function storeGet(key, fallback) { return rawGet(PREFIX, key, fallback); }
+  function storeSet(key, value) { rawSet(PREFIX, key, value); }
+  function storeRemove(key) { rawRemove(PREFIX, key); }
+
+  function v2Get(key, fallback) { return rawGet(PREFIX2, key, fallback); }
+  function v2Set(key, value) { rawSet(PREFIX2, key, value); }
+  function v2Remove(key) { rawRemove(PREFIX2, key); }
 
   function getResults() {
     var r = storeGet('results', {});
@@ -96,16 +106,36 @@
 
   function saveStats(s) { storeSet('stats', s); }
 
-  function progressKey(dateKey, level) { return 'progress:' + dateKey + ':' + level; }
+  /* ------------------------- levels progress --------------------------- */
 
-  function getDayResults(dateKey) {
-    var r = getResults()[dateKey];
-    return r && typeof r === 'object' ? r : {};
+  // quiver:v2:levels = { highest: 0, stars: { "1": 3, "2": 2, ... } }
+  // `highest` is the highest level completed (0 = none). Only the next
+  // level beyond it (highest + 1) is unlocked.
+  function getLevelProgress() {
+    var p = v2Get('levels', null);
+    if (!p || typeof p !== 'object') p = {};
+    var stars = (p.stars && typeof p.stars === 'object') ? p.stars : {};
+    var clean = {};
+    Object.keys(stars).forEach(function (k) {
+      var n = parseInt(k, 10);
+      var s = stars[k] | 0;
+      if (n >= 1 && s >= 1) clean[String(n)] = Math.min(3, s);
+    });
+    return { highest: Math.max(0, p.highest | 0), stars: clean };
   }
 
-  function isSolved(dateKey, level) { return !!getDayResults(dateKey)[level]; }
+  function saveLevelProgress(p) { v2Set('levels', { highest: p.highest, stars: p.stars }); }
 
-  /* ------------------------------- dates ------------------------------- */
+  function levelStars(n) {
+    var p = getLevelProgress();
+    return p.stars[String(n)] | 0;
+  }
+
+  function maxUnlocked() {
+    return getLevelProgress().highest + 1;
+  }
+
+  /* ------------------------------ dates ------------------------------- */
 
   function todayKey() {
     var d = new Date();
@@ -130,12 +160,25 @@
     try { return gen.puzzleNumber(dateKey); } catch (e) { return 1; }
   }
 
+  /* ------------------------------- results ----------------------------- */
+
+  function getDayResults(dateKey) {
+    var r = getResults()[dateKey];
+    return r && typeof r === 'object' ? r : {};
+  }
+
+  function dailyResult(dateKey) {
+    var day = getDayResults(dateKey);
+    return day && day[DAILY_LEVEL] && typeof day[DAILY_LEVEL] === 'object' ? day[DAILY_LEVEL] : null;
+  }
+
   /* -------------------------------- state ------------------------------ */
 
   var state = {
+    mode: 'levels',         // 'levels' | 'daily'
     today: todayKey(),
-    dateKey: '',
-    level: 'easy',
+    dateKey: '',            // only used by the Daily
+    levelNum: 1,
     puzzle: null,
     removed: new Set(),
     cracked: new Set(),
@@ -213,24 +256,18 @@
     return 1;
   }
 
-  function isLocked(dateKey, level) {
-    if (level === 'easy') return false;
-    if (dateKey !== state.today) return false; // archive days unlock every board
-    var day = getDayResults(dateKey);
-    return level === 'medium' ? !day.easy : !day.medium;
-  }
-
   function hintsLeft() {
-    if (state.level === 'easy') return Infinity;
-    return Math.max(0, HINTS[state.level] - state.hintCount);
+    if (state.mode === 'levels' && state.levelNum <= 10) return Infinity;
+    var max = state.mode === 'levels' ? 3 : DAILY_HINTS;
+    return Math.max(0, max - state.hintCount);
   }
 
   /* --------------------------- progress & results ---------------------- */
 
-  function saveProgress() {
-    var key = progressKey(state.dateKey, state.level);
-    if (state.done || !state.puzzle) { storeRemove(key); return; }
-    storeSet(key, {
+  function progressKey(dateKey) { return 'progress:' + dateKey + ':' + DAILY_LEVEL; }
+
+  function snapshot() {
+    return {
       removed: Array.from(state.removed),
       cracked: Array.from(state.cracked),
       mistakes: state.mistakes,
@@ -239,11 +276,26 @@
       hintUsed: state.hintUsed,
       tapLog: state.tapLog.slice(-200),
       counted: state.counted
-    });
+    };
   }
 
-  function restoreProgress() {
-    var prog = storeGet(progressKey(state.dateKey, state.level), null);
+  // Levels mode keeps one in-progress board in quiver:v2:level-progress;
+  // the Daily keeps the old per-date key so old saves still resume.
+  function saveProgress() {
+    if (!state.puzzle) return;
+    if (state.mode === 'levels') {
+      if (state.done) { v2Remove('level-progress'); return; }
+      var data = snapshot();
+      data.level = state.levelNum;
+      v2Set('level-progress', data);
+      return;
+    }
+    var key = progressKey(state.dateKey);
+    if (state.done) { storeRemove(key); return; }
+    storeSet(key, snapshot());
+  }
+
+  function applyProgress(prog) {
     if (!prog || typeof prog !== 'object') return false;
     var ids = new Set(state.puzzle.arrows.map(function (a) { return a.id; }));
     state.removed = new Set((prog.removed || []).filter(function (id) { return ids.has(id); }));
@@ -257,21 +309,27 @@
     return true;
   }
 
+  function restoreProgress() {
+    if (state.mode === 'levels') {
+      var lp = v2Get('level-progress', null);
+      if (!lp || typeof lp !== 'object' || (lp.level | 0) !== state.levelNum) return false;
+      return applyProgress(lp);
+    }
+    return applyProgress(storeGet(progressKey(state.dateKey), null));
+  }
+
   function markStarted() {
     if (state.counted) return;
     state.counted = true;
-    if (!isSolved(state.dateKey, state.level)) {
-      var stats = getStats();
-      stats.played += 1;
-      saveStats(stats);
-    }
     saveProgress();
   }
 
-  function saveResult() {
+  // First solve of today's Daily updates the streak and best; replays and
+  // archive days never touch the streak.
+  function saveDailyResult() {
     var results = getResults();
     var day = results[state.dateKey] && typeof results[state.dateKey] === 'object' ? results[state.dateKey] : {};
-    var first = !day[state.level];
+    var first = !day[DAILY_LEVEL];
     var result = {
       stars: starsFor(state.mistakes),
       mistakes: state.mistakes,
@@ -280,7 +338,7 @@
       shape: state.puzzle.shapeName,
       at: Date.now()
     };
-    if (first) day[state.level] = result;
+    if (first) day[DAILY_LEVEL] = result;
     results[state.dateKey] = day;
     storeSet('results', results);
 
@@ -289,7 +347,7 @@
       stats.solved += 1;
       stats.starsSum += result.stars;
       stats.starsCount += 1;
-      if (state.dateKey === state.today && state.level === 'easy' && stats.lastSolved !== state.dateKey) {
+      if (state.dateKey === state.today && stats.lastSolved !== state.dateKey) {
         var y = new Date();
         y.setDate(y.getDate() - 1);
         var yesterday = y.getFullYear() + '-' + pad2(y.getMonth() + 1) + '-' + pad2(y.getDate());
@@ -300,6 +358,19 @@
       saveStats(stats);
     }
     return result;
+  }
+
+  // Levels are always replayable; the best star count for a level is kept
+  // and completing a new level unlocks the next one.
+  function recordLevelWin() {
+    var prog = getLevelProgress();
+    var stars = starsFor(state.mistakes);
+    var key = String(state.levelNum);
+    var before = prog.stars[key] | 0;
+    if (stars > before) prog.stars[key] = stars;
+    if (state.levelNum > prog.highest) prog.highest = state.levelNum;
+    saveLevelProgress(prog);
+    return stars;
   }
 
   /* -------------------------------- SVG -------------------------------- */
@@ -465,7 +536,8 @@
   }
 
   function buildBoardSvg() {
-    return buildSvgFor(state.puzzle, state.removed, state.cracked, state.hintId, true, LABEL[state.level] + ' board');
+    var label = state.mode === 'levels' ? 'Level ' + state.levelNum + ' board' : 'Daily board';
+    return buildSvgFor(state.puzzle, state.removed, state.cracked, state.hintId, true, label);
   }
 
   /* ------------------------------- render ------------------------------ */
@@ -474,9 +546,10 @@
     clear(el.board);
     if (!state.puzzle) return;
     el.board.appendChild(buildBoardSvg());
-    var result = getDayResults(state.dateKey)[state.level];
     if (state.done) {
-      var stars = result ? result.stars : starsFor(state.mistakes);
+      var stars = state.mode === 'levels'
+        ? levelStars(state.levelNum) || starsFor(state.mistakes)
+        : (dailyResult(state.dateKey) ? dailyResult(state.dateKey).stars : starsFor(state.mistakes));
       el.badge.hidden = false;
       el.badge.textContent = 'Solved ' + '⭐'.repeat(stars);
     } else {
@@ -486,7 +559,8 @@
 
   function renderInfo() {
     if (!state.puzzle) return;
-    el.shape.textContent = (state.archive ? 'Shape: ' : 'Today’s shape: ') + state.puzzle.shapeName;
+    var prefix = state.mode === 'levels' ? 'Shape: ' : (state.archive ? 'Shape: ' : 'Today’s shape: ');
+    el.shape.textContent = prefix + state.puzzle.shapeName;
     el.arrowsLeft.textContent = 'Arrows left: ' + aliveArrows().length;
     el.mistakes.textContent = 'Oops: ' + state.mistakes;
     if (state.combo >= 2) {
@@ -501,20 +575,22 @@
   }
 
   function renderTabs() {
-    LEVELS.forEach(function (level) {
-      var btn = $('tab-' + level);
+    MODES.forEach(function (mode) {
+      var btn = $('tab-' + mode);
       if (!btn) return;
-      var locked = isLocked(state.dateKey, level);
-      var solved = isSolved(state.dateKey, level);
-      btn.textContent = LABEL[level].toUpperCase() + (locked ? ' 🔒' : solved ? ' ✓' : '');
-      btn.classList.toggle('is-active', state.level === level);
-      btn.classList.toggle('is-locked', locked);
-      btn.setAttribute('aria-selected', state.level === level ? 'true' : 'false');
+      btn.classList.toggle('is-active', state.mode === mode);
+      btn.setAttribute('aria-selected', state.mode === mode ? 'true' : 'false');
     });
+    var arch = $('btn-archive');
+    if (arch) arch.hidden = state.mode !== 'daily';
   }
 
   function renderHeader() {
-    el.puzzleNo.textContent = '#' + paddedNumber(state.dateKey);
+    if (state.mode === 'levels') {
+      el.puzzleNo.textContent = 'Level ' + state.levelNum;
+    } else {
+      el.puzzleNo.textContent = '#' + paddedNumber(state.dateKey);
+    }
     el.archiveBar.hidden = !state.archive;
     if (state.archive) {
       el.archiveLabel.textContent = 'Archive · #' + paddedNumber(state.dateKey) + ' · ' + prettyDate(state.dateKey);
@@ -527,7 +603,7 @@
 
   function renderControls() {
     var left = hintsLeft();
-    el.hintLabel.textContent = state.level === 'easy' ? 'Hint' : 'Hint · ' + (left === Infinity ? '∞' : left);
+    el.hintLabel.textContent = left === Infinity ? 'Hint · ∞' : 'Hint · ' + left;
     el.undo.disabled = state.done || state.history.length === 0;
     el.hint.disabled = state.done || left <= 0;
   }
@@ -699,8 +775,13 @@
 
   function win() {
     state.done = true;
-    saveResult();
-    storeRemove(progressKey(state.dateKey, state.level));
+    if (state.mode === 'levels') {
+      recordLevelWin();
+      v2Remove('level-progress');
+    } else {
+      saveDailyResult();
+      storeRemove(progressKey(state.dateKey));
+    }
     clearTimeout(state.comboTimer);
     clearHint();
     state.combo = 0;
@@ -843,8 +924,11 @@
     if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* ignore */ } }
   }
 
+  var MODAL_IDS = ['help-modal', 'stats-modal', 'levels-modal', 'archive-modal', 'result-modal', 'confirm-modal', 'tutorial'];
+
   function closeAllModals() {
-    ['help-modal', 'stats-modal', 'archive-modal', 'result-modal', 'confirm-modal'].forEach(function (id) {
+    MODAL_IDS.forEach(function (id) {
+      if (id === 'tutorial') return; // the tutorial closes via its own buttons
       var overlay = $(id);
       if (overlay && !overlay.hidden) closeModal(overlay);
     });
@@ -872,14 +956,23 @@
     return '⭐'.repeat(Math.max(0, Math.min(3, n)));
   }
 
+  // Spoiler-free share text. Levels: "QUIVER · Level 12 ⭐⭐⭐". Daily:
+  // "QUIVER #4 · Heart ❤️" with the Daily stars.
   function buildShareText() {
-    var day = getDayResults(state.dateKey);
     var row = state.tapLog.slice(-24).join('') + (state.hintUsed ? ' 💡' : '');
+    if (state.mode === 'levels') {
+      var stars = levelStars(state.levelNum) || starsFor(state.mistakes);
+      return [
+        'QUIVER · Level ' + state.levelNum + ' ' + '⭐'.repeat(stars),
+        row,
+        siteUrl()
+      ].join('\n');
+    }
+    var res = dailyResult(state.dateKey);
+    var dStars = res ? res.stars : starsFor(state.mistakes);
     return [
       'QUIVER #' + paddedNumber(state.dateKey) + ' · ' + state.puzzle.shapeName,
-      'Easy ' + starsText(day.easy && day.easy.stars) +
-        ' · Medium ' + starsText(day.medium && day.medium.stars) +
-        ' · Hard ' + starsText(day.hard && day.hard.stars),
+      'Daily ' + starsText(dStars),
       row,
       siteUrl()
     ].join('\n');
@@ -923,15 +1016,23 @@
   /* -------------------------------- result ----------------------------- */
 
   function openResult() {
-    var day = getDayResults(state.dateKey);
-    var result = day[state.level] || { stars: starsFor(state.mistakes), mistakes: state.mistakes, hints: state.hintCount };
+    var isLevels = state.mode === 'levels';
+    var saved = isLevels ? null : dailyResult(state.dateKey);
+    var result = saved || { stars: starsFor(state.mistakes), mistakes: state.mistakes, hints: state.hintCount, taps: state.taps };
     var sub = $('result-sub');
     var detail = $('result-detail');
     var starsEl = $('result-stars');
     var banner = $('complete-banner');
     var next = $('btn-next');
+    var replay = $('btn-replay');
+    var title = $('result-title');
 
-    if (sub) sub.textContent = LABEL[state.level] + ' · #' + paddedNumber(state.dateKey) + ' · ' + state.puzzle.shapeName;
+    if (title) title.textContent = isLevels ? 'Level complete!' : 'Board cleared!';
+    if (sub) {
+      sub.textContent = isLevels
+        ? 'Level ' + state.levelNum + ' · ' + state.puzzle.shapeName
+        : 'Daily #' + paddedNumber(state.dateKey) + ' · ' + state.puzzle.shapeName;
+    }
 
     if (starsEl) {
       clear(starsEl);
@@ -952,24 +1053,36 @@
       detail.textContent = bits.join(' · ');
     }
 
-    var all = !!(day.easy && day.medium && day.hard);
-    if (banner) banner.hidden = !all;
+    if (banner) banner.hidden = isLevels;
 
-    var idx = LEVELS.indexOf(state.level);
-    var nextLevel = LEVELS[idx + 1];
-    if (next && nextLevel) {
-      next.hidden = false;
-      next.textContent = 'Next: ' + LABEL[nextLevel] + ' →';
-      next.onclick = function () {
-        closeModal($('result-modal'));
-        setLevel(nextLevel);
-      };
-    } else if (next) {
-      next.hidden = true;
+    if (next) {
+      next.hidden = !isLevels;
+      if (isLevels) {
+        next.textContent = 'Next level →';
+        next.onclick = function () {
+          closeModal($('result-modal'));
+          loadLevel(state.levelNum + 1);
+        };
+      }
     }
+
+    if (replay) {
+      replay.hidden = false;
+      replay.onclick = function () {
+        closeModal($('result-modal'));
+        if (isLevels) loadLevel(state.levelNum);
+        else loadDaily(state.dateKey, state.archive);
+      };
+    }
+
+    if (el.countdownLine) el.countdownLine.hidden = isLevels;
 
     openModal('result-modal');
     updateCountdown();
+    if (isLevels && next) {
+      var focusIt = function () { try { next.focus(); } catch (e) { /* ignore */ } };
+      if (reduceMotion) focusIt(); else setTimeout(focusIt, 80);
+    }
   }
 
   function msToMidnight() {
@@ -991,24 +1104,46 @@
 
   function openStats() {
     var s = getStats();
-    var avg = s.starsCount ? (s.starsSum / s.starsCount) : 0;
-    if (!s.starsCount) {
-      // Older saves may predate starsSum: derive the average from stored results.
-      var results = getResults(), sum = 0, count = 0;
-      Object.keys(results).forEach(function (key) {
-        var day = results[key];
-        LEVELS.forEach(function (level) {
-          if (day && day[level] && day[level].stars) { sum += day[level].stars; count += 1; }
-        });
-      });
-      if (count) avg = sum / count;
-    }
-    $('stat-played').textContent = s.played;
-    $('stat-solved').textContent = s.solved;
+    var prog = getLevelProgress();
+    var done = Object.keys(prog.stars).length;
+    var totalStars = 0;
+    Object.keys(prog.stars).forEach(function (k) { totalStars += prog.stars[k]; });
+    $('stat-levels').textContent = done;
+    $('stat-highest').textContent = Math.max(1, prog.highest);
+    $('stat-stars').textContent = totalStars;
     $('stat-streak').textContent = s.streak;
     $('stat-best').textContent = s.best;
-    $('stat-avg').textContent = avg ? avg.toFixed(1) + ' ⭐' : '—';
     openModal('stats-modal');
+  }
+
+  /* ------------------------------ levels map --------------------------- */
+
+  function openLevels() {
+    var prog = getLevelProgress();
+    var top = prog.highest + 1;
+    var grid = $('level-grid');
+    clear(grid);
+    for (var n = 1; n <= top; n++) {
+      var stars = prog.stars[String(n)] | 0;
+      var cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'level-cell' +
+        (stars ? ' is-done' : '') +
+        (n === top ? ' is-next' : '') +
+        (state.mode === 'levels' && n === state.levelNum ? ' is-current' : '');
+      cell.setAttribute('data-level', n);
+      cell.setAttribute('aria-label', 'Level ' + n + (stars ? ', ' + stars + ' stars' : ', not solved yet'));
+      var num = document.createElement('b');
+      num.textContent = n;
+      var mark = document.createElement('small');
+      mark.textContent = stars ? '⭐'.repeat(stars) : (n === top ? 'PLAY' : '·');
+      cell.appendChild(num);
+      cell.appendChild(mark);
+      grid.appendChild(cell);
+    }
+    $('levels-sub').textContent = 'Solved ' + Object.keys(prog.stars).length + ' · same boards for everyone · tap a number to play';
+    openModal('levels-modal');
+    grid.scrollTop = grid.scrollHeight;
   }
 
   /* ------------------------------- archive ----------------------------- */
@@ -1020,12 +1155,12 @@
     for (var n = todayNum; n >= 1; n--) {
       var dateKey = dateKeyForNumber(n);
       var shape = '—';
-      try { shape = gen.generatePuzzle(dateKey, 'easy').shapeName; } catch (e) { /* keep placeholder */ }
-      var day = getDayResults(dateKey);
+      try { shape = gen.generatePuzzle(dateKey, DAILY_LEVEL).shapeName; } catch (e) { /* keep placeholder */ }
+      var res = dailyResult(dateKey);
       var row = document.createElement('button');
       row.type = 'button';
       row.className = 'archive-row';
-      row.setAttribute('aria-label', 'Puzzle ' + n + ', ' + prettyDate(dateKey) + ', ' + shape);
+      row.setAttribute('aria-label', 'Daily ' + n + ', ' + prettyDate(dateKey) + ', ' + shape + (res ? ', ' + res.stars + ' stars' : ', not played'));
 
       var dayLabel = document.createElement('span');
       dayLabel.className = 'a-day';
@@ -1037,10 +1172,7 @@
 
       var statsLine = document.createElement('span');
       statsLine.className = 'a-stats';
-      statsLine.textContent = LEVELS.map(function (level) {
-        var r = day[level];
-        return LABEL[level] + ' ' + (r ? starsText(r.stars) : '·');
-      }).join('  ');
+      statsLine.textContent = res ? 'Daily ' + starsText(res.stars) : 'Daily · not played yet';
 
       row.appendChild(dayLabel);
       row.appendChild(shapeLabel);
@@ -1048,9 +1180,7 @@
       row.addEventListener('click', (function (key) {
         return function () {
           closeModal($('archive-modal'));
-          state.archive = true;
-          state.dateKey = key;
-          loadPuzzle();
+          loadDaily(key, true);
         };
       })(dateKey));
       list.appendChild(row);
@@ -1060,18 +1190,7 @@
 
   /* ------------------------------- puzzles ----------------------------- */
 
-  function setLevel(level) {
-    if (LEVELS.indexOf(level) === -1) return;
-    if (!state.archive && isLocked(state.dateKey, level)) {
-      showToast(isLocked(state.dateKey, 'medium') ? 'Solve Easy first!' : 'Solve Medium first!');
-      return;
-    }
-    state.level = level;
-    storeSet('lastLevel', level);
-    loadPuzzle();
-  }
-
-  function loadPuzzle() {
+  function resetBoardState() {
     clearHint();
     clearTimeout(state.comboTimer);
     state.combo = 0;
@@ -1085,25 +1204,52 @@
     state.hintCount = 0;
     state.hintUsed = false;
     state.tapLog = [];
+  }
 
+  function showBoardError() {
+    clear(el.board);
+    el.board.textContent = 'This board could not be built. Please refresh.';
+    el.arrowsLeft.textContent = 'Arrows left: 0';
+    el.mistakes.textContent = 'Oops: 0';
+  }
+
+  // Load level `n` (clamped to the unlocked range 1..highest+1).
+  function loadLevel(n) {
+    var top = maxUnlocked();
+    var level = Math.max(1, Math.min(top, Math.floor(n) || 1));
+    state.mode = 'levels';
+    state.levelNum = level;
+    state.archive = false;
+    resetBoardState();
     try {
-      state.puzzle = gen ? gen.generatePuzzle(state.dateKey, state.level) : null;
+      state.puzzle = gen && typeof gen.generateLevel === 'function' ? gen.generateLevel(level) : null;
     } catch (e) {
       state.puzzle = null;
     }
-
-    if (!state.puzzle) {
-      clear(el.board);
-      el.board.textContent = 'This board could not be built. Try another day.';
-      el.arrowsLeft.textContent = 'Arrows left: 0';
-      el.mistakes.textContent = 'Oops: 0';
-      return;
+    if (!state.puzzle) { showBoardError(); render(); return; }
+    if (restoreProgress() && state.removed.size >= state.puzzle.arrows.length) {
+      // A saved level that was already cleared: start it fresh instead.
+      resetBoardState();
+      v2Remove('level-progress');
     }
+    render();
+  }
 
-    restoreProgress();
-
-    // A saved board that was already cleared: start it fresh instead.
-    if (state.removed.size >= state.puzzle.arrows.length) {
+  // Load the Daily for `dateKey` (today, or an archive day).
+  function loadDaily(dateKey, archive) {
+    var key = dateKey || state.today;
+    state.today = todayKey();
+    state.mode = 'daily';
+    state.dateKey = key;
+    state.archive = !!archive && key !== state.today;
+    resetBoardState();
+    try {
+      state.puzzle = gen ? gen.generatePuzzle(key, DAILY_LEVEL) : null;
+    } catch (e) {
+      state.puzzle = null;
+    }
+    if (!state.puzzle) { showBoardError(); render(); return; }
+    if (restoreProgress() && state.removed.size >= state.puzzle.arrows.length) {
       restartBoardSilently();
     }
     render();
@@ -1119,16 +1265,25 @@
     state.hintUsed = false;
     state.counted = false;
     state.done = false;
-    storeRemove(progressKey(state.dateKey, state.level));
+    storeRemove(progressKey(state.dateKey));
+  }
+
+  function setMode(mode) {
+    if (mode === 'daily') {
+      loadDaily(state.today);
+      return;
+    }
+    // Levels mode resumes the board in progress, else plays the next level.
+    var top = maxUnlocked();
+    var resume = v2Get('level-progress', null);
+    var start = top;
+    if (resume && (resume.level | 0) >= 1 && (resume.level | 0) <= top) start = resume.level | 0;
+    loadLevel(start);
   }
 
   function backToToday() {
-    state.archive = false;
-    state.today = todayKey();
-    state.dateKey = state.today;
-    if (isLocked(state.today, state.level)) state.level = 'easy';
-    loadPuzzle();
-    showToast('Back to today’s puzzle');
+    loadDaily(state.today);
+    showToast('Back to today’s Daily');
   }
 
   /* ------------------------------- tutorial ---------------------------- */
@@ -1278,14 +1433,33 @@
       });
     }
 
-    Array.prototype.slice.call(el.tabs.querySelectorAll('.tab')).forEach(function (btn) {
-      btn.addEventListener('click', function () { setLevel(btn.getAttribute('data-level')); });
+    var tabs = el.tabs.querySelectorAll('.tab[data-mode]');
+    Array.prototype.slice.call(tabs).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var mode = btn.getAttribute('data-mode');
+        if (mode === state.mode && !state.archive) return;
+        setMode(mode);
+      });
     });
+
+    var grid = $('level-grid');
+    if (grid) {
+      grid.addEventListener('click', function (event) {
+        var cell = event.target;
+        while (cell && cell !== grid && !(cell.classList && cell.classList.contains('level-cell'))) cell = cell.parentNode;
+        if (!cell || cell === grid) return;
+        var n = Number(cell.getAttribute('data-level'));
+        if (!n) return;
+        closeModal($('levels-modal'));
+        loadLevel(n);
+      });
+    }
 
     $('btn-undo').addEventListener('click', undo);
     $('btn-hint').addEventListener('click', useHint);
     $('btn-restart').addEventListener('click', openRestartConfirm);
     $('btn-help').addEventListener('click', function () { openModal('help-modal'); });
+    $('btn-levels').addEventListener('click', openLevels);
     $('btn-stats').addEventListener('click', openStats);
     $('btn-archive').addEventListener('click', openArchive);
     $('btn-today').addEventListener('click', backToToday);
@@ -1306,7 +1480,8 @@
       });
     });
 
-    ['help-modal', 'stats-modal', 'archive-modal', 'result-modal', 'confirm-modal'].forEach(function (id) {
+    MODAL_IDS.forEach(function (id) {
+      if (id === 'tutorial') return;
       var overlay = $(id);
       if (!overlay) return;
       overlay.addEventListener('click', function (event) {
@@ -1321,8 +1496,7 @@
 
       if (event.key === 'Escape') { closeAllModals(); return; }
 
-      var anyOpen = ['help-modal', 'stats-modal', 'archive-modal', 'result-modal', 'confirm-modal']
-        .some(function (id) { return !$(id).hidden; });
+      var anyOpen = MODAL_IDS.some(function (id) { return !$(id).hidden; });
       if (anyOpen || !state.puzzle) return;
 
       var key = String(event.key || '').toLowerCase();
@@ -1336,12 +1510,11 @@
     var now = todayKey();
     if (now === state.today) return;
     state.today = now;
-    showToast('New puzzle available!', 'Load', function () {
-      state.archive = false;
-      state.dateKey = state.today;
-      if (isLocked(state.today, state.level)) state.level = 'easy';
-      loadPuzzle();
-      showToast('Fresh puzzle — good luck! 🏹');
+    if (state.mode === 'levels') { loadLevel(state.levelNum); return; }
+    if (state.archive) return; // finish the archive board first
+    showToast('New Daily available!', 'Load', function () {
+      loadDaily(state.today);
+      showToast('Fresh Daily — good luck! 🏹');
     }, 8000);
   }
 
@@ -1366,18 +1539,16 @@
   function boot() {
     state.today = todayKey();
     state.dateKey = state.today;
-    var stored = storeGet('lastLevel', 'easy');
-    state.level = LEVELS.indexOf(stored) === -1 ? 'easy' : stored;
+    state.mode = 'levels'; // Levels is the default for new and returning players.
 
-    if (!gen || typeof gen.generatePuzzle !== 'function') {
+    if (!gen || typeof gen.generateLevel !== 'function' || typeof gen.generatePuzzle !== 'function') {
       el.board.textContent = 'The puzzle engine did not load. Please refresh the page.';
       return;
     }
 
-    if (isLocked(state.dateKey, state.level)) state.level = 'easy';
     initParticles();
     wire();
-    loadPuzzle();
+    setMode('levels');
     updateCountdown();
     setInterval(tickDay, 60000);
     setInterval(function () {

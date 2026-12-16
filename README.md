@@ -1,6 +1,6 @@
 # QUIVER 🏹
 
-A free daily arrow puzzle. Every day a new shape hides a grid of arrows — tap the free ones so they fly off the board, and free the blocked ones in the right order. Built for the Meltdown Hacks hackathon. No accounts, no ads, no backend.
+A free arrow puzzle. Every board hides arrows inside a shape — tap the free ones so they fly off the board, and free the blocked ones in the right order. Play endless **Levels**, or take on one new **Daily** board every day. Built for the Meltdown Hacks hackathon. No accounts, no ads, no backend.
 
 **Play:** <add your Cloudflare Pages link here>
 
@@ -8,23 +8,34 @@ A free daily arrow puzzle. Every day a new shape hides a grid of arrows — tap 
 - Tap an arrow that has a clear path to the edge. It slides off the board the way it points.
 - If another arrow is in the way it bumps, flashes red and counts as a mistake. Free the arrow in front of it first.
 - **Ice arrows** (pale blue, ❄) crack on the first tap and fly on the second.
-- You get **stars** for the mistakes you make: 0–1 mistakes = ⭐⭐⭐, 2–3 = ⭐⭐, 4+ = ⭐.
-- Three boards a day: **Easy** (5×5), **Medium** (7×7) and **Hard** (9×9). Solve Easy to unlock Medium, and Medium to unlock Hard.
-- Hints: unlimited on Easy, 3 on Medium and Hard. Using one adds 💡 to your share text.
+- You get **stars** for the mistakes you make: 0–1 mistakes = ⭐⭐⭐, 2–3 = ⭐⭐, 4+ = ⭐. There is no game over.
+- **Levels** (default): endless boards, the same for everyone. Level 1 starts as a 5×5 board with 3 arrows; every few levels the grid, arrow count, ice arrows and required chain depth grow — up to 9×9 with 40 arrows. Solve a level to unlock the next one. 🗺 opens the level map (tap any unlocked number to play or replay it).
+- **Daily**: one board a day (7×7, Medium shape). Replay it as often as you like — only the first solve of today counts for your 🔥 streak. 📅 next to the tabs opens the Daily archive (one row per day, playable any time without touching your streak).
+- Hints: unlimited on Levels 1–10, then 3 per level. The Daily gives 3. Using one adds 💡 to your share text.
 - Undo (↩ / `U`), Hint (💡 / `H`) and Restart (⟲ / `R`) are always available.
-- A first-visit practice board teaches the two rules in about ten seconds. It can be replayed from ❓.
-- The same date always gives the same puzzle for everyone. Finish **today's Easy** to keep your streak.
+- A first-visit practice board teaches the two rules in about ten seconds, then drops you on Level 1. It can be replayed from ❓.
+- 📊 shows levels completed, highest level, total stars, daily streak and best streak.
 
 ### Share text
 
+Levels (no spoilers):
+
 ```
-QUIVER #4 · Heart ❤️
-Easy ⭐⭐⭐ · Medium ⭐⭐ · Hard —
-🟩🟩🟩🟥🟩🟩🟩🟩 💡
+QUIVER · Level 12 ⭐⭐⭐
+🟩🟩🟩🟥🟩🟩
 <site url>
 ```
 
-🟩 = arrow cleared, 🟥 = blocked tap, 🧊 = first tap on an ice arrow. No spoilers.
+Daily:
+
+```
+QUIVER #4 · Heart ❤️
+Daily ⭐⭐⭐
+🟩🟩🟩🟩🟩🟩🟩🟩 💡
+<site url>
+```
+
+🟩 = arrow cleared, 🟥 = blocked tap, 🧊 = first tap on an ice arrow.
 
 ## Run it locally
 No build step, no dependencies. Either open `index.html` in a browser, or:
@@ -33,7 +44,7 @@ No build step, no dependencies. Either open `index.html` in a browser, or:
 npx serve .
 ```
 
-Check that the puzzle generator is sound (400 days × 3 levels, deterministic and solvable):
+Check that the generators are sound (Daily: 400 days; Levels 1–300: deterministic, solvable, on-table counts, smooth difficulty curve):
 
 ```
 node check-generator.js
@@ -42,17 +53,19 @@ node check-generator.js
 ## Files
 | File | What it is |
 |---|---|
-| index.html | The page (header, board, modals) |
+| index.html | The page (header, tabs, board, modals) |
 | style.css | Dark navy theme, layout and animations |
-| generator.js | Seeded daily puzzle generator (pure code, works in the browser and in Node) |
+| generator.js | Seeded puzzle generators (pure code, works in the browser and in Node): `generatePuzzle(dateKey, level)` for Daily and `generateLevel(n)` for Levels, plus the difficulty table `LEVEL_TIERS` |
 | app.js | Game state, rendering, input, storage, tutorial, sharing |
-| check-generator.js | Test: 400 days × 3 levels deterministic, in range, non-overlapping, solvable |
+| check-generator.js | Tests: Daily 400 days × 3 levels + Levels 1–300, determinism, solvability, counts, depth |
 | AGENTS.md, SPEC.md, TASKS.md | Instructions and notes for the AI coding tools |
 | views.js | Legacy from the previous game — unused, kept only for history |
 
 ## Notes
-- Progress and stats live in `localStorage` under the `quiver:v1:` prefix (always wrapped in `try/catch`, so the game still works with storage blocked).
-- Keyboard: number-free play — `U` undo, `H` hint, `R` restart, `Esc` closes dialogs.
+- **Levels** progress lives in `localStorage` under `quiver:v2:levels` (`{ highest, stars: { "1": 3, ... } }`), and the in-progress level board under `quiver:v2:level-progress` (so a refresh resumes mid-level).
+- **Daily** keeps the original `quiver:v1:` keys (`results`, `stats`, `progress:<date>:medium`, `seenTutorial`), so saves from the three-board version still load: old Daily streaks, best streak and Medium results carry over.
+- Every storage call is wrapped in `try/catch`, so the game still works with storage blocked.
+- Keyboard: `U` undo, `H` hint, `R` restart, `Esc` closes dialogs.
 - Animations respect `prefers-reduced-motion`.
 - No external images, fonts, CDNs, analytics or API calls. Emoji and inline SVG only.
 
