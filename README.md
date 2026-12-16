@@ -58,7 +58,7 @@ node check-generator.js
 | generator.js | Seeded puzzle generators (pure code, works in the browser and in Node): `generatePuzzle(dateKey, level)` for Daily and `generateLevel(n)` for Levels, plus the difficulty table `LEVEL_TIERS` |
 | app.js | Game state, rendering, input, storage, tutorial, sharing, leaderboard UI + background sync |
 | config.js | Public settings: `SUPABASE_URL` + `SUPABASE_ANON_KEY` (left empty → the leaderboard shows "Leaderboard coming soon" and nothing external loads) |
-| auth.js | All Supabase code: lazy pinned `@supabase/supabase-js@2.45.4` loader, nickname validation + blocklist, anonymous join, progress sync, leaderboard reads and profile delete |
+| auth.js | All Supabase code: lazy pinned `@supabase/supabase-js@2.120.0` loader, nickname validation + blocklist, anonymous join, progress sync, leaderboard reads and profile delete |
 | terms.html, privacy.html | Short Terms of Use and Privacy Policy pages linked from the game footer and Join form |
 | check-generator.js | Tests: Daily 400 days × 3 levels + Levels 1–300, determinism, solvability, counts, depth |
 | AGENTS.md, SPEC.md, TASKS.md | Instructions and notes for the AI coding tools |

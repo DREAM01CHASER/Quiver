@@ -5,6 +5,6 @@
  * Leave both empty to hide the leaderboard and show "Leaderboard coming soon".
  */
 window.QUIVER_CONFIG = {
-  SUPABASE_URL: "",
-  SUPABASE_ANON_KEY: ""
+  SUPABASE_URL: "https://qasftvjstiubpedvavvg.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_UgcpwHa8rVYPzZgLWdf0vQ_AIj-zU8D"
 };
