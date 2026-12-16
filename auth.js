@@ -2,13 +2,15 @@
  * All Supabase code lives here. The game never depends on the network:
  * every function resolves to a plain result object and never throws.
  * The SDK is loaded only from the one pinned CDN script below (and only
- * when the player opens the leaderboard, taps Join, or a saved player exists).
- * app.js only calls the small API exposed as window.QuiverAuth.
+ * when a saved player is checked, the player opens the leaderboard, or
+ * taps Join & play). app.js only calls the small API exposed as
+ * window.QuiverAuth.
  *
  * Diagnostics: an unconfigured config.js is console.warn'ed once, naming the
  * missing/malformed value (never the key). Real SDK/auth/RPC failures are
  * console.error'ed with the server message + code so they can be read in the
- * browser console, while the UI shows one friendly message.
+ * browser console, while the UI shows one friendly message plus a short
+ * "Details: <stage> — <message>" line. The API key is never printed.
  */
 (function (root) {
   'use strict';
@@ -24,7 +26,7 @@
   var FRIENDLY = 'Could not reach the leaderboard. Try again.';
   var SDK_TIMEOUT = 12000;
   var CALL_TIMEOUT = 12000;
-  var LB_LIMIT = 50;
+  var LB_LIMIT = 100;
 
   // Short blocklist: English plus common Hindi-in-English abuse terms.
   // Checked against the lowercased nickname with spaces and underscores removed.
@@ -38,10 +40,23 @@
     'kamine', 'bsdk', 'bkl', 'lodu', 'suar', 'tatti', 'gadha', 'bewakoof', 'namard'
   ];
 
+  // Name generator word lists: adjective + animal + number, always <= 16 chars.
+  var ADJECTIVES = [
+    'Swift', 'Neon', 'Solar', 'Lunar', 'Bold', 'Calm', 'Sharp', 'Bright',
+    'Frost', 'Ember', 'Pixel', 'Turbo', 'Mellow', 'Nimble', 'Lucky', 'Cosmic',
+    'Cobalt', 'Jade', 'Amber', 'Vivid', 'Quiet', 'Rapid', 'Zesty', 'Brave'
+  ];
+  var ANIMALS = [
+    'Fox', 'Owl', 'Wolf', 'Bear', 'Hawk', 'Lynx', 'Otter', 'Panda', 'Tiger',
+    'Eagle', 'Crab', 'Moth', 'Falcon', 'Koala', 'Seal', 'Raven', 'Gecko',
+    'Bison', 'Finch', 'Sloth', 'Orca', 'Yak'
+  ];
+
   var client = null;
   var clientPromise = null;
   var sdkPromise = null;
   var configState = null;
+  var sdkDetail = '';
 
   // "Configured" = an https:// URL ending in .supabase.co AND a non-empty key.
   // Warns once, naming exactly which value is missing or malformed (never the key).
@@ -88,6 +103,18 @@
     return { ok: true, name: name, message: '' };
   }
 
+  // Random valid name such as SwiftFox42 or NeonOwl7 (always <= 16 chars).
+  function suggestNickname() {
+    for (var i = 0; i < 30; i++) {
+      var a = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)];
+      var b = ANIMALS[Math.floor(Math.random() * ANIMALS.length)];
+      var n = Math.floor(Math.random() * 99) + 1;
+      var name = a + b + n;
+      if (name.length <= 16 && validateNickname(name).ok) return name;
+    }
+    return 'NeonOwl7';
+  }
+
   /* ------------------------- error logging helpers ---------------------- */
 
   // Pulls { message, code, status } out of any error shape (PostgREST, Auth, fetch, string).
@@ -127,15 +154,20 @@
   // Turns any failed timed() result into a logged, friendly result object.
   // `err` may be {__timeout:true}, {__error: raw}, or a raw error object.
   function failed(action, err, extra) {
+    var detail;
     if (err && err.__timeout) {
-      console.error(TAG + ' ' + action + ' failed: request timed out after ' + CALL_TIMEOUT +
-        ' ms (offline, blocked, or Supabase unreachable)');
-    } else if (err && err.__error) {
-      logFailure(action, err.__error);
+      detail = 'Request timed out after ' + CALL_TIMEOUT + ' ms';
+      console.error(TAG + ' ' + action + ' failed: ' + detail +
+        ' (offline, blocked, or Supabase unreachable)');
     } else {
-      logFailure(action, err);
+      var raw = err && err.__error ? err.__error : err;
+      logFailure(action, raw);
+      detail = errorDetail(raw);
     }
-    var out = { ok: false, code: 'error', message: FRIENDLY };
+    var out = {
+      ok: false, code: 'error', message: FRIENDLY,
+      stage: action, detail: detail, technical: true
+    };
     if (extra) for (var k in extra) out[k] = extra[k];
     return out;
   }
@@ -172,6 +204,17 @@
     });
   }
 
+  // SDK/connection failure result shape with stage + detail for the name gate.
+  function sdkResult(extra) {
+    var out = {
+      ok: false, code: 'sdk', message: FRIENDLY, technical: true,
+      stage: 'Loading the leaderboard script',
+      detail: sdkDetail || ('Failed to load ' + SDK_URL)
+    };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    return out;
+  }
+
   /* ------------------------------ SDK loader ---------------------------- */
 
   // Injects the pinned supabase-js UMD script once, with timeout + retry on failure.
@@ -190,8 +233,11 @@
         var ready = !!(ok && root.supabase && typeof root.supabase.createClient === 'function');
         if (!ready) {
           sdkPromise = null; // allow a later retry
+          sdkDetail = 'Failed to load ' + SDK_URL + ' (' + (why || 'script error / blocked') + ')';
           console.error(TAG + ' Failed to load the supabase-js SDK from ' + SDK_URL + ' (' +
             (why || 'script error / blocked') + '). Check your connection, ad-blocker or the CDN; the game still works without the leaderboard.');
+        } else {
+          sdkDetail = '';
         }
         resolve(ready);
       }
@@ -223,6 +269,7 @@
         return client;
       } catch (e) {
         clientPromise = null;
+        sdkDetail = errorDetail(e);
         logFailure('createClient', e);
         return null;
       }
@@ -236,33 +283,83 @@
   function getSessionUser() {
     if (!enabled()) return Promise.resolve({ ok: true, user: null, disabled: true });
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, user: null, reason: 'sdk' };
+      if (!sb) return sdkResult({ user: null, reason: 'sdk' });
       return timed(sb.auth.getSession()).then(function (res) {
         var err = timedError(res);
         if (err) {
-          failed('auth.getSession', err);
-          return { ok: false, user: null, reason: 'session' };
+          return failed('auth.getSession', err, { code: 'auth', user: null, reason: 'session' });
         }
         var session = res.data && res.data.session;
         return { ok: true, user: session && session.user ? session.user : null };
       });
     }).catch(function (e) {
       logFailure('auth.getSession', e);
-      return { ok: false, user: null, reason: 'sdk' };
+      return {
+        ok: false, user: null, reason: 'sdk', code: 'sdk', message: FRIENDLY,
+        technical: true, stage: 'auth.getSession', detail: errorDetail(e)
+      };
+    });
+  }
+
+  // Fetches the current session user's own players row: { ok, row } or { ok:false, err }.
+  function fetchOwnRow(sb, userId) {
+    return timed(sb.from('players').select('id, nickname').eq('id', userId).maybeSingle()).then(function (res) {
+      var err = timedError(res);
+      if (err) return { ok: false, err: err };
+      return { ok: true, row: res.data || null };
+    });
+  }
+
+  // Full player validity check used by the name gate: session + own players row.
+  // Resolves { ok, configured, user, hasRow, row } or a failed technical result.
+  function checkPlayer() {
+    if (!enabled()) return Promise.resolve({ ok: true, configured: false, user: null, hasRow: false });
+    return getClient().then(function (sb) {
+      if (!sb) return sdkResult({ configured: true, user: null, hasRow: false });
+      return timed(sb.auth.getSession()).then(function (res) {
+        var err = timedError(res);
+        if (err) {
+          return failed('auth.getSession', err, {
+            code: 'auth', configured: true, user: null, hasRow: false
+          });
+        }
+        var session = res.data && res.data.session;
+        if (!session || !session.user) {
+          return { ok: true, configured: true, user: null, hasRow: false };
+        }
+        var user = session.user;
+        return fetchOwnRow(sb, user.id).then(function (r) {
+          if (!r.ok) {
+            var raw = r.err && r.err.__error ? r.err.__error : r.err;
+            return failed('players select (own row)', raw, {
+              configured: true, user: user, hasRow: false
+            });
+          }
+          return { ok: true, configured: true, user: user, hasRow: !!r.row, row: r.row || null };
+        });
+      });
+    }).catch(function (e) {
+      logFailure('checkPlayer', e);
+      return {
+        ok: false, code: 'error', message: FRIENDLY, technical: true,
+        stage: 'checkPlayer', detail: errorDetail(e),
+        configured: true, user: null, hasRow: false
+      };
     });
   }
 
   // Checks whether the current anonymous session already owns a leaderboard row
   // (e.g. the local player key was cleared). Clients may select their own row.
   function hasOwnPlayerRow(sb, userId) {
-    return timed(sb.from('players').select('id').eq('id', userId).maybeSingle()).then(function (res) {
-      var err = timedError(res);
-      if (err) {
+    return fetchOwnRow(sb, userId).then(function (r) {
+      if (!r.ok) {
         // Not fatal on its own: the insert below will surface the real error if it matters.
-        if (!err.__timeout) logFailure('players select (own row)', err);
+        if (!(r.err && r.err.__timeout)) {
+          logFailure('players select (own row)', r.err && r.err.__error ? r.err.__error : r.err);
+        }
         return false;
       }
-      return !!res.data;
+      return !!r.row;
     });
   }
 
@@ -271,7 +368,7 @@
   function ensureSignedIn(sb, fresh) {
     return timed(sb.auth.getSession()).then(function (res) {
       var err = timedError(res);
-      if (err) failed('auth.getSession', err);
+      if (err) failed('auth.getSession', err); // log, then fall through to sign-in
       var session = err ? null : (res.data && res.data.session);
       if (!session || !session.user) return null;
       if (!fresh) return session.user;
@@ -283,17 +380,15 @@
       if (user) return { ok: true, user: user };
       return timed(sb.auth.signInAnonymously()).then(function (res) {
         var err = timedError(res);
-        if (err) {
-          failed('auth.signInAnonymously', err);
-          return { ok: false, user: null };
-        }
+        if (err) return failed('auth.signInAnonymously', err, { code: 'auth', user: null });
         var s = res.data && res.data.session;
         if (!s || !s.user) {
-          failed('auth.signInAnonymously', { message: 'No session returned' });
-          return { ok: false, user: null };
+          return failed('auth.signInAnonymously', { message: 'No session returned' }, { code: 'auth', user: null });
         }
         return { ok: true, user: s.user };
       });
+    }).catch(function (e) {
+      return failed('auth.signInAnonymously', e, { code: 'auth', user: null });
     });
   }
 
@@ -304,23 +399,34 @@
   function joinNickname(raw, opts) {
     var v = validateNickname(raw);
     if (!v.ok) return Promise.resolve({ ok: false, code: 'invalid', message: v.message });
-    if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon' });
+    if (!enabled()) {
+      return Promise.resolve({
+        ok: false, code: 'disabled', message: FRIENDLY, technical: true,
+        stage: 'Config', detail: 'Leaderboard coming soon — add your Supabase URL and key to config.js'
+      });
+    }
     opts = opts || {};
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, code: 'sdk', message: FRIENDLY };
+      if (!sb) return sdkResult();
       return ensureSignedIn(sb, !!opts.fresh).then(function (a) {
-        if (!a.ok) return { ok: false, code: 'auth', message: FRIENDLY };
+        if (!a || !a.ok) {
+          return (a && a.ok === false) ? a : failed('auth', { message: 'Sign-in failed' }, { code: 'auth' });
+        }
         var user = a.user;
         return timed(sb.from('players').insert({ id: user.id, nickname: v.name })).then(function (res) {
           var err = timedError(res);
           if (err) {
-            var detail = err.__error ? err.__error : (err.code || err.message ? err : null);
-            if (detail && detail.code === '23505') {
-              logFailure('players insert', detail);
-              if (/pkey|players_id/i.test(String(detail.message || '') + ' ' + String(detail.details || ''))) {
+            var rawErr = err.__error ? err.__error : err;
+            if (!err.__timeout && rawErr && rawErr.code === '23505') {
+              if (/pkey|players_id/i.test(String(rawErr.message || '') + ' ' + String(rawErr.details || ''))) {
                 // This anonymous session already owns a row (rare half-finished join).
-                return { ok: false, code: 'error', message: FRIENDLY };
+                logFailure('players insert', rawErr);
+                return {
+                  ok: false, code: 'error', message: FRIENDLY, technical: true,
+                  stage: 'players insert', detail: errorDetail(rawErr)
+                };
               }
+              // Taken nickname is an expected user outcome, not a console error.
               return { ok: false, code: 'taken', message: 'That name is taken, try another' };
             }
             return failed('players insert', err);
@@ -335,9 +441,9 @@
 
   // Background progress sync. The RPC only ever moves the player's row up.
   function submitProgress(level, stars) {
-    if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled' });
+    if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon' });
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, code: 'sdk', message: FRIENDLY };
+      if (!sb) return sdkResult();
       return timed(sb.rpc('submit_progress', {
         p_level: Math.max(0, level | 0),
         p_stars: Math.max(0, stars | 0)
@@ -362,12 +468,12 @@
     };
   }
 
-  // Top players (guests may call this).
+  // Leaderboard (guests may call this). New database order: stars, level, updated_at.
   function fetchLeaderboard(limit) {
     var n = limit || LB_LIMIT;
     if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon', rows: [] });
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, code: 'sdk', message: FRIENDLY, rows: [] };
+      if (!sb) return sdkResult({ rows: [] });
       return timed(sb.rpc('get_leaderboard', { p_limit: n })).then(function (res) {
         var err = timedError(res);
         if (err) return failed('get_leaderboard (RPC)', err, { rows: [] });
@@ -381,11 +487,11 @@
     });
   }
 
-  // Signed-in player's own rank (used when outside the top 50).
+  // Signed-in player's own rank (used for the rank chip, You card and outside top 100).
   function fetchMyRank() {
     if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon', row: null });
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, code: 'sdk', message: FRIENDLY, row: null };
+      if (!sb) return sdkResult({ row: null });
       return timed(sb.rpc('get_my_rank')).then(function (res) {
         var err = timedError(res);
         if (err) return failed('get_my_rank (RPC)', err, { row: null });
@@ -399,11 +505,32 @@
     });
   }
 
+  // Total number of players from get_player_count().
+  function getPlayerCount() {
+    if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon', count: 0 });
+    return getClient().then(function (sb) {
+      if (!sb) return sdkResult({ count: 0 });
+      return timed(sb.rpc('get_player_count')).then(function (res) {
+        var err = timedError(res);
+        if (err) return failed('get_player_count (RPC)', err, { count: 0 });
+        var d = res.data;
+        if (Array.isArray(d)) d = d[0];
+        if (d && typeof d === 'object') {
+          d = d.get_player_count != null ? d.get_player_count : (d.count != null ? d.count : d.n);
+        }
+        var count = Number(d);
+        return { ok: true, count: isFinite(count) ? Math.max(0, Math.floor(count)) : 0 };
+      });
+    }).catch(function (e) {
+      return failed('get_player_count (RPC)', e, { count: 0 });
+    });
+  }
+
   // Deletes only the player's own leaderboard row, then signs out.
   function deleteProfile() {
     if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon' });
     return getClient().then(function (sb) {
-      if (!sb) return { ok: false, code: 'sdk', message: FRIENDLY };
+      if (!sb) return sdkResult();
       return timed(sb.rpc('delete_my_profile')).then(function (res) {
         var err = timedError(res);
         if (err) return failed('delete_my_profile (RPC)', err);
@@ -463,7 +590,10 @@
   root.QuiverAuth = {
     enabled: enabled,
     validateNickname: validateNickname,
+    suggestNickname: suggestNickname,
     getSessionUser: getSessionUser,
+    checkPlayer: checkPlayer,
+    getPlayerCount: getPlayerCount,
     joinNickname: joinNickname,
     submitProgress: submitProgress,
     fetchLeaderboard: fetchLeaderboard,

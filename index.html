@@ -29,6 +29,7 @@
       <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5.5 18.5 18.5 5.5M18.5 5.5h-7.6M18.5 5.5v7.6"/></symbol>
       <symbol id="i-ice" viewBox="0 0 24 24"><path d="M12 2.8v18.4M4 7.4l16 9.2M20 7.4 4 16.6M9.8 4.2 12 6.4l2.2-2.2M9.8 19.8 12 17.6l2.2 2.2"/></symbol>
       <symbol id="i-block" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M3.5 10.5h17M3.5 15h17M9.3 5v5.5M14.7 10.5V15M9.3 15v4"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></symbol>
     </defs>
   </svg>
 
@@ -50,13 +51,14 @@
         </div>
       </div>
       <div class="tools">
-        <button class="tool" id="btn-levels" type="button" aria-label="Level map" title="Level map"><svg class="icon" aria-hidden="true"><use href="#i-map"/></svg></button>
-        <button class="tool" id="btn-leaderboard" type="button" aria-label="Top players" title="Top players"><svg class="icon" aria-hidden="true"><use href="#i-trophy"/></svg></button>
-        <button class="tool" id="btn-stats" type="button" aria-label="Your stats" title="Your stats"><svg class="icon" aria-hidden="true"><use href="#i-stats"/></svg></button>
         <button class="tool" id="btn-help" type="button" aria-label="How to play" title="How to play"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
         <button class="tool" id="btn-sound" type="button" aria-label="Sound on — tap to mute" aria-pressed="true" title="Sound"><svg class="icon icon-on" aria-hidden="true"><use href="#i-sound-on"/></svg><svg class="icon icon-off" aria-hidden="true" hidden><use href="#i-sound-off"/></svg></button>
       </div>
     </header>
+
+    <div class="rank-row">
+      <button class="rank-chip" id="rank-chip" type="button" aria-label="Your leaderboard rank">🏆 …</button>
+    </div>
 
     <div class="tabs" role="tablist" aria-label="Game mode">
       <button class="tab is-active" id="tab-levels" data-mode="levels" role="tab" aria-selected="true">LEVELS</button>
@@ -88,23 +90,22 @@
     </div>
 
     <p class="day-note" id="day-note" hidden></p>
-
-    <footer class="foot-links" aria-label="About QUIVER">
-      <a href="terms.html" target="_blank" rel="noopener">Terms</a>
-      <span aria-hidden="true">·</span>
-      <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>
-      <span aria-hidden="true">·</span>
-      <a href="mailto:colabwithsuccess@gmail.com">Contact</a>
-    </footer>
   </main>
 
-  <div class="notice" id="storage-notice" role="region" aria-label="Storage notice" hidden>
-    <p>Quiver saves your progress in your browser. No ads, no tracking.</p>
-    <div class="notice-actions">
-      <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>
-      <button class="mini" id="notice-ok" type="button">OK</button>
-    </div>
-  </div>
+  <nav class="bottom-nav" id="bottom-nav" aria-label="Main navigation">
+    <button class="nav-tab is-active" id="btn-play" type="button" aria-current="page">
+      <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Play</span>
+    </button>
+    <button class="nav-tab" id="btn-levels" type="button">
+      <svg class="icon" aria-hidden="true"><use href="#i-map"/></svg><span>Levels</span>
+    </button>
+    <button class="nav-tab" id="btn-leaderboard" type="button">
+      <svg class="icon" aria-hidden="true"><use href="#i-trophy"/></svg><span>Ranks</span>
+    </button>
+    <button class="nav-tab" id="btn-stats" type="button">
+      <svg class="icon" aria-hidden="true"><use href="#i-stats"/></svg><span>Stats</span>
+    </button>
+  </nav>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <span id="toast-text"></span>
@@ -153,21 +154,35 @@
         <button class="btn btn--ghost" id="profile-join" type="button" hidden>Join the leaderboard</button>
       </section>
       <div class="modal-actions"><button class="btn" data-close type="button">Close</button></div>
+      <footer class="foot-links foot-links--modal" aria-label="About QUIVER">
+        <a href="terms.html" target="_blank" rel="noopener">Terms</a>
+        <span aria-hidden="true">·</span>
+        <a href="privacy.html" target="_blank" rel="noopener">Privacy</a>
+        <span aria-hidden="true">·</span>
+        <a href="mailto:colabwithsuccess@gmail.com">Contact</a>
+      </footer>
     </section>
   </div>
 
-  <!-- Top players / leaderboard -->
-  <div class="overlay" id="leaderboard-modal" hidden>
-    <section class="modal modal--tall" role="dialog" aria-modal="true" aria-labelledby="leaderboard-title">
+  <!-- Leaderboard (full-height sheet) -->
+  <div class="overlay overlay--ranks" id="leaderboard-modal" hidden>
+    <section class="modal modal--ranks" role="dialog" aria-modal="true" aria-labelledby="leaderboard-title">
       <button class="modal-x" data-close aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
-      <h2 id="leaderboard-title">Top players</h2>
-      <p class="modal-sub" id="lb-sub">Best levels and stars from QUIVER players</p>
+      <h2 id="leaderboard-title">Leaderboard</h2>
+      <p class="modal-sub" id="lb-sub">Ranked by total stars ⭐ · ties by highest level</p>
+      <p class="lb-count" id="lb-count" hidden></p>
+      <section class="lb-you" id="lb-you-card" hidden aria-label="Your leaderboard standing">
+        <span class="lb-you-label">You</span>
+        <b class="lb-you-rank" id="lb-you-rank">#—</b>
+        <span class="lb-you-name" id="lb-you-name"></span>
+        <span class="lb-you-stats" id="lb-you-stats"></span>
+      </section>
       <div class="lb-banner" id="lb-banner" hidden>
-        <p id="lb-banner-text">Join the leaderboard</p>
+        <p id="lb-banner-text">Join to appear on the leaderboard</p>
         <button class="btn btn--sm" id="lb-join-btn" type="button">Join</button>
       </div>
       <div class="lb-head" id="lb-head" hidden>
-        <span aria-hidden="true">#</span><span>Player</span><span>Level</span><span>Stars</span>
+        <span aria-hidden="true">#</span><span>Player</span><span>Stars</span><span>Level</span>
       </div>
       <div class="lb-list" id="lb-list" role="list" aria-live="polite"></div>
       <div class="modal-actions">
@@ -177,25 +192,30 @@
     </section>
   </div>
 
-  <!-- Join the leaderboard -->
-  <div class="overlay" id="join-modal" hidden>
-    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="join-title">
-      <button class="modal-x" data-close aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
-      <h2 id="join-title">Join the leaderboard</h2>
-      <p class="modal-sub">Pick a nickname for the public Top players list. Your name cannot be changed later.</p>
-      <p class="join-warn">Do not use your real name or personal details.</p>
-      <label class="field-label" for="join-nickname">Nickname</label>
-      <input class="field" id="join-nickname" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="e.g. Arrow_Ace7" aria-describedby="join-nickname-hint join-error">
-      <p class="field-hint" id="join-nickname-hint" aria-live="polite">3–16 characters: letters, digits, underscore and single spaces.</p>
-      <div class="check-row">
-        <input type="checkbox" id="join-terms">
-        <label for="join-terms">I am 13 or older and I accept the <a href="terms.html" target="_blank" rel="noopener">Terms</a> and the <a href="privacy.html" target="_blank" rel="noopener">Privacy Policy</a></label>
+  <!-- Required name gate (full-screen, cannot be dismissed) -->
+  <div class="overlay overlay--gate" id="name-gate" hidden>
+    <section class="gate-card" role="dialog" aria-modal="true" aria-labelledby="gate-title" aria-describedby="gate-desc">
+      <h2 id="gate-title">Welcome to Quiver! Choose your player name</h2>
+      <p class="gate-desc" id="gate-desc">Your name appears on the public leaderboard. Do not use your real name. It cannot be changed later.</p>
+      <p class="gate-deleted" id="gate-deleted" hidden>Your profile was deleted. Choose a new name to keep playing on the leaderboard.</p>
+      <label class="field-label" for="gate-nickname">Player name</label>
+      <div class="gate-input-row">
+        <input class="field" id="gate-nickname" type="text" maxlength="16" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="e.g. Arrow_Ace7" aria-describedby="gate-hint gate-error" autofocus>
+        <button class="btn btn--ghost gate-suggest" id="gate-suggest" type="button">🎲 Suggest a name</button>
       </div>
-      <p class="form-error" id="join-error" role="alert" hidden></p>
-      <div class="modal-actions">
-        <button class="btn btn--ghost" data-close type="button">Cancel</button>
-        <button class="btn" id="join-submit" type="button" disabled>Join</button>
+      <p class="field-hint" id="gate-hint" aria-live="polite">3–16 characters: letters, digits, underscore and single spaces.</p>
+      <div class="check-row gate-check">
+        <input type="checkbox" id="gate-terms">
+        <label for="gate-terms">I am 13 or older and I accept the <a href="terms.html" target="_blank" rel="noopener noreferrer">Terms</a> and the <a href="privacy.html" target="_blank" rel="noopener noreferrer">Privacy Policy</a></label>
       </div>
+      <p class="form-error" id="gate-error" role="alert" hidden></p>
+      <p class="gate-details" id="gate-details" hidden></p>
+      <div class="gate-actions">
+        <button class="btn btn--wide btn--hero" id="gate-join" type="button" disabled>Join &amp; play</button>
+        <button class="btn btn--ghost" id="gate-retry" type="button" hidden>Try again</button>
+      </div>
+      <button class="gate-skip" id="gate-skip" type="button" hidden>Play without the leaderboard this time</button>
+      <p class="gate-note">Quiver saves your progress in this browser. No ads, no tracking.</p>
     </section>
   </div>
 
@@ -242,6 +262,7 @@
       <p class="result-sub" id="result-sub"></p>
       <div class="stars" id="result-stars" role="img" aria-label="Star rating"></div>
       <p class="result-detail" id="result-detail"></p>
+      <p class="result-rank" id="result-rank" hidden></p>
       <div class="modal-actions modal-actions--result">
         <button class="btn btn--wide btn--hero" id="btn-next" type="button" hidden>Next level →</button>
         <button class="btn btn--ghost" id="btn-replay" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-replay"/></svg><span>Replay</span></button>

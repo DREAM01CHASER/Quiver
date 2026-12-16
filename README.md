@@ -57,7 +57,7 @@ node check-generator.js
 | style.css | Dark navy theme, layout and animations |
 | generator.js | Seeded puzzle generators (pure code, works in the browser and in Node): `generatePuzzle(dateKey, level)` for Daily and `generateLevel(n)` for Levels, plus the difficulty table `LEVEL_TIERS` |
 | app.js | Game state, rendering, input, storage, tutorial, sharing, leaderboard UI + background sync |
-| config.js | Public settings: `SUPABASE_URL` + `SUPABASE_ANON_KEY` (left empty → the leaderboard shows "Leaderboard coming soon" and nothing external loads) |
+| config.js | Public settings: `SUPABASE_URL` + `SUPABASE_ANON_KEY` (fill with your Supabase project URL and publishable/anon key; when unconfigured the game stays playable without the leaderboard) |
 | auth.js | All Supabase code: lazy pinned `@supabase/supabase-js@2.120.0` loader, nickname validation + blocklist, anonymous join, progress sync, leaderboard reads and profile delete |
 | terms.html, privacy.html | Short Terms of Use and Privacy Policy pages linked from the game footer and Join form |
 | check-generator.js | Tests: Daily 400 days × 3 levels + Levels 1–300, determinism, solvability, counts, depth |
@@ -67,7 +67,7 @@ node check-generator.js
 ## Notes
 - **Levels** progress lives in `localStorage` under `quiver:v2:levels` (`{ highest, stars: { "1": 3, ... } }`), and the in-progress level board under `quiver:v2:level-progress` (so a refresh resumes mid-level).
 - **Daily** keeps the original `quiver:v1:` keys (`results`, `stats`, `progress:<date>:medium`, `seenTutorial`), so saves from the three-board version still load: old Daily streaks, best streak and Medium results carry over.
-- **Leaderboard** is optional. `quiver:v2:player` stores only `{ nickname }` and `quiver:v2:noticeSeen` remembers the first-visit storage notice. Paste your Supabase project URL and **anon** key into `config.js` to turn it on (never a `service_role` or secret key). Guests can view the Top players list; joining uses Supabase anonymous auth and asks for age 13+. Delete your profile any time from Stats. When unconfigured, offline or the database is down, the game plays exactly as before.
+- **Leaderboard**: on the first visit you choose a public nickname before playing. `quiver:v2:player` stores only `{ nickname }`. The leaderboard ranks players by total stars, then highest level. Paste your Supabase project URL and **publishable** (or anon) key into `config.js` (never a `service_role` secret key). Joining uses Supabase anonymous auth and asks you to confirm you are 13+. View the Ranks screen from the bottom bar, and delete your profile any time from Stats. If the leaderboard cannot be reached, after two failed tries you can choose "Play without the leaderboard this time" (saved for that visit only, in `sessionStorage`).
 - Every storage call is wrapped in `try/catch`, so the game still works with storage blocked.
 - Keyboard: `U` undo, `H` hint, `R` restart, `Esc` closes dialogs.
 - Animations respect `prefers-reduced-motion`.

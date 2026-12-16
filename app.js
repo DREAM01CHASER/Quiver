@@ -18,7 +18,7 @@
   var DIRS = { U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1] };
   var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var gen = window.QuiverGen || null;
-  var auth = window.QuiverAuth || null;   // optional leaderboard API (auth.js)
+  var auth = window.QuiverAuth || null;   // leaderboard API (auth.js)
 
   /* ------------------------------ elements ----------------------------- */
 
@@ -89,6 +89,17 @@
   function v2Get(key, fallback) { return rawGet(PREFIX2, key, fallback); }
   function v2Set(key, value) { rawSet(PREFIX2, key, value); }
   function v2Remove(key) { rawRemove(PREFIX2, key); }
+
+  // Per-visit sessionStorage helpers (used only for the name-gate skip flag).
+  function sessionGet(key) {
+    try { return window.sessionStorage.getItem(key); } catch (e) { return null; }
+  }
+  function sessionSet(key, value) {
+    try { window.sessionStorage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+  function sessionRemove(key) {
+    try { window.sessionStorage.removeItem(key); } catch (e) { /* ignore */ }
+  }
 
   function getResults() {
     var r = storeGet('results', {});
@@ -202,16 +213,21 @@
 
   /* --------------------------- leaderboard state ----------------------- */
 
-  var LB_TTL = 60000;
+  var LB_TTL = 20000;                                   // leaderboard cache: 20 seconds
+  var RANKS_REFRESH_MS = 30000;                         // auto-refresh while Ranks is open
+  var GATE_SKIP_KEY = 'quiver:v2:gate-skipped';         // sessionStorage: skip is for this visit only
   var FRIENDLY_LB = 'Could not reach the leaderboard. Try again.';   // mirrors auth.js FRIENDLY
-  var authUser = null;          // Supabase user for the saved player, or null
+  var authUser = null;          // Supabase user for the valid saved player, or null
   var authChecked = false;
-  var leaderboard = { cache: null, at: 0, seq: 0 };
-  var joinBusy = false;
+  var leaderboard = { cache: null, at: 0, seq: 0, timer: null };
+  var rankInfo = { row: null, loading: false, seq: 0 };  // my rank/stars/level for the chip
+  var gate = { open: false, busy: false, failures: 0, skipUnlocked: false, deleted: false, checking: false };
+  var resultRankCtx = null;     // rank delta shown in the level-complete modal
   var deleteBusy = false;
   var playerEpoch = 0;
   var downToastAt = 0;
-  var syncState = { inFlight: false, pending: false, timer: null, lastFailAt: 0, lastSent: null };
+  var syncState = { inFlight: false, pending: false, timer: null, lastFailAt: 0, lastSent: null, promise: null };
+  var gateCheckTimer = null;
 
   /* -------------------------- colour helpers --------------------------- */
 
@@ -821,6 +837,7 @@
   }
 
   function tapArrow(id) {
+    if (gate.open) return;              // name gate blocks the board until a name is accepted
     if (!state.puzzle || state.done) return;
     var arrow = findArrow(id);
     if (!arrow || state.removed.has(id)) return;
@@ -905,6 +922,7 @@
   }
 
   function undo() {
+    if (gate.open) return;
     if (!state.puzzle) return;
     if (state.done) { showToast('This board is already cleared'); return; }
     if (!state.history.length) { showToast('Nothing to undo yet'); return; }
@@ -922,6 +940,7 @@
   }
 
   function restartBoard() {
+    if (gate.open) return;
     state.removed = new Set();
     state.cracked = new Set();
     state.mistakes = 0;
@@ -941,6 +960,7 @@
   }
 
   function useHint() {
+    if (gate.open) return;
     if (!state.puzzle || state.done) return;
     if (hintsLeft() <= 0) { showToast('No hints left on this board'); return; }
     var free = freeIds();
@@ -963,10 +983,11 @@
 
   function win() {
     state.done = true;
+    resultRankCtx = null;
     if (state.mode === 'levels') {
       recordLevelWin();
       v2Remove('level-progress');
-      syncProgress(false);   // background leaderboard sync, never blocks the win
+      startRankAfterLevel();   // sync + rank refresh, never blocks the result modal
     } else {
       saveDailyResult();
       storeRemove(progressKey(state.dateKey));
@@ -1217,7 +1238,8 @@
         };
       }
     }
-    requestAnimationFrame(function () { el.toast.classList.add('is-in'); });
+    if (!reduceMotion) { try { void el.toast.offsetWidth; } catch (e) { /* ignore */ } }
+    el.toast.classList.add('is-in');
     toastTimer = setTimeout(hideToast, ms || 2200);
   }
 
@@ -1235,22 +1257,27 @@
 
   function openModal(id) {
     var overlay = $(id);
-    if (!overlay) return;
+    if (!overlay || gate.open) return;
     lastFocus = document.activeElement;
     overlay.hidden = false;
-    if (reduceMotion) { overlay.classList.add('is-open'); return; }
-    requestAnimationFrame(function () { overlay.classList.add('is-open'); });
+    if (NAV_FOR_MODAL[id]) setActiveNav(NAV_FOR_MODAL[id]);
+    if (!overlay.classList.contains('is-open')) {
+      if (!reduceMotion) { try { void overlay.offsetWidth; } catch (e) { /* ignore */ } }
+      overlay.classList.add('is-open');
+    }
   }
 
   function closeModal(overlay) {
     if (!overlay) return;
+    if (overlay.id === 'leaderboard-modal') stopRanksTimer();
     overlay.classList.remove('is-open');
-    if (reduceMotion) { overlay.hidden = true; return; }
-    setTimeout(function () { if (!overlay.classList.contains('is-open')) overlay.hidden = true; }, 210);
+    if (reduceMotion) { overlay.hidden = true; updateNavActive(); return; }
+    setTimeout(function () { if (!overlay.classList.contains('is-open')) overlay.hidden = true; updateNavActive(); }, 210);
     if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* ignore */ } }
+    updateNavActive();
   }
 
-  var MODAL_IDS = ['help-modal', 'stats-modal', 'leaderboard-modal', 'join-modal', 'delete-modal', 'levels-modal', 'archive-modal', 'result-modal', 'confirm-modal', 'tutorial'];
+  var MODAL_IDS = ['help-modal', 'stats-modal', 'leaderboard-modal', 'delete-modal', 'levels-modal', 'archive-modal', 'result-modal', 'confirm-modal', 'tutorial'];
 
   function closeAllModals() {
     MODAL_IDS.forEach(function (id) {
@@ -1262,6 +1289,7 @@
 
   /** Replace the default hint text of the confirm dialog (used for restart). */
   function openRestartConfirm() {
+    if (gate.open) return;
     if (!state.puzzle) return;
     var text = $('confirm-text');
     if (text) text.textContent = 'Arrows come back and mistakes reset. Hints used stay used.';
@@ -1381,6 +1409,8 @@
       detail.textContent = bits.join(' · ');
     }
 
+    renderResultRank();
+
     if (banner) banner.hidden = isLevels;
 
     if (next) {
@@ -1445,6 +1475,11 @@
   }
 
   function openStats() {
+    if (gate.open) return;
+    ['leaderboard-modal', 'levels-modal', 'archive-modal', 'help-modal'].forEach(function (id) {
+      var ov = $(id);
+      if (ov && !ov.hidden) closeModal(ov);
+    });
     fillStats();
     openModal('stats-modal');
     refreshProfile();
@@ -1467,6 +1502,22 @@
   function savePlayer(nickname) { v2Set('player', { nickname: nickname }); }
   function removeSavedPlayer() { v2Remove('player'); }
 
+  function gateSkippedThisVisit() { return sessionGet(GATE_SKIP_KEY) === '1'; }
+  function setGateSkipped() { sessionSet(GATE_SKIP_KEY, '1'); }
+  function clearGateSkipped() { sessionRemove(GATE_SKIP_KEY); }
+
+  // No-leaderboard mode: leaderboard not configured, or the safety exit was
+  // used for this visit (sessionStorage only, so the gate returns next visit).
+  function isNoLeaderboardMode() {
+    return !authEnabled() || gateSkippedThisVisit();
+  }
+
+  // A verified player: saved nickname + Supabase session + players row
+  // (checked at boot or created by the gate join).
+  function isActivePlayer() {
+    return !!(authEnabled() && !gateSkippedThisVisit() && getSavedPlayer() && authUser && gate.hasRow !== false);
+  }
+
   // Local level progress in the shape the leaderboard RPC expects.
   function localTotals() {
     var prog = getLevelProgress();
@@ -1482,27 +1533,123 @@
     showToast(FRIENDLY_LB, null, null, 2600);
   }
 
-  // Checks the saved Supabase session. No saved player => plain guest, no SDK load.
-  function refreshAuthState() {
-    var saved = getSavedPlayer();
-    if (!authEnabled() || !saved) {
-      authUser = null;
-      authChecked = true;
-      return Promise.resolve({ ok: true, user: null });
+  /* --------------------------- background inert ------------------------ */
+
+  var inertNodes = [];
+
+  function initInertNodes() {
+    inertNodes = [];
+    ['main.app', '#bottom-nav', '#toast'].forEach(function (sel) {
+      var node = document.querySelector(sel);
+      if (node) inertNodes.push(node);
+    });
+  }
+
+  function setBackgroundInert(on) {
+    if (!inertNodes.length) initInertNodes();
+    inertNodes.forEach(function (node) {
+      try { node.inert = !!on; } catch (e) { /* ignore */ }
+      if (on) node.setAttribute('inert', '');
+      else node.removeAttribute('inert');
+    });
+  }
+
+  /* ------------------------------ bottom nav --------------------------- */
+
+  var NAV_BTNS = { play: 'btn-play', levels: 'btn-levels', leaderboard: 'btn-leaderboard', stats: 'btn-stats' };
+  var NAV_FOR_MODAL = { 'leaderboard-modal': 'leaderboard', 'levels-modal': 'levels', 'stats-modal': 'stats' };
+
+  function setActiveNav(name) {
+    Object.keys(NAV_BTNS).forEach(function (key) {
+      var btn = $(NAV_BTNS[key]);
+      if (!btn) return;
+      var on = key === name;
+      btn.classList.toggle('is-active', on);
+      if (on) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+  }
+
+  // Keeps the bottom nav highlighting whichever screen is actually open.
+  function updateNavActive() {
+    var ids = ['leaderboard-modal', 'levels-modal', 'stats-modal'];
+    for (var i = 0; i < ids.length; i++) {
+      var ov = $(ids[i]);
+      if (ov && ov.classList.contains('is-open')) { setActiveNav(NAV_FOR_MODAL[ids[i]]); return; }
     }
-    return auth.getSessionUser().then(function (res) {
-      authChecked = true;
-      if (!res || !res.ok) {
-        authUser = null;
-        if (res && res.reason === 'sdk') notifyLeaderboardDown();
-        return { ok: false, reason: res && res.reason, user: null };
+    setActiveNav('play');
+  }
+
+  function initNav() {
+    var play = $('btn-play');
+    var levels = $('btn-levels');
+    var ranks = $('btn-leaderboard');
+    var stats = $('btn-stats');
+    if (play) play.addEventListener('click', function () {
+      if (gate.open) return;
+      closeAllModals();
+      setActiveNav('play');
+    });
+    if (levels) levels.addEventListener('click', function () {
+      if (gate.open) return;
+      if ($('stats-modal').classList.contains('is-open')) closeModal($('stats-modal'));
+      if ($('leaderboard-modal').classList.contains('is-open')) closeModal($('leaderboard-modal'));
+      openLevels();
+    });
+    if (ranks) ranks.addEventListener('click', function () {
+      if (gate.open) return;
+      openLeaderboard();
+    });
+    if (stats) stats.addEventListener('click', function () {
+      if (gate.open) return;
+      openStats();
+    });
+  }
+
+  /* ------------------------------ rank chip ---------------------------- */
+
+  function chipText() {
+    if (isNoLeaderboardMode()) return '🏆 Join';
+    if (!isActivePlayer()) return '🏆 …';
+    var row = rankInfo.row;
+    if (row && row.rank !== null && row.rank !== undefined && isFinite(Number(row.rank))) {
+      return '🏆 #' + Number(row.rank) + ' · ' + (Number(row.total_stars) || 0) + '⭐ · Level ' + (Number(row.highest_level) || 0);
+    }
+    if (rankInfo.loading && !rankInfo.failed) return '🏆 …';
+    var totals = localTotals();
+    return '🏆 — · ' + totals.stars + '⭐ · Level ' + totals.level;
+  }
+
+  function renderRankChip() {
+    var chip = $('rank-chip');
+    if (!chip) return;
+    var noLb = isNoLeaderboardMode();
+    chip.textContent = chipText();
+    chip.classList.toggle('is-join', noLb);
+    chip.classList.toggle('is-loading', !noLb && !rankInfo.row && (rankInfo.loading || !isActivePlayer()));
+    chip.setAttribute('aria-label', noLb ? 'Join to appear on the leaderboard — open Ranks' : 'Your leaderboard rank — open Ranks');
+  }
+
+  // Fetches get_my_rank() and updates the chip. Resolves { ok, row } and never rejects.
+  function refreshRankChip() {
+    if (!isActivePlayer()) { rankInfo.loading = false; renderRankChip(); return Promise.resolve({ ok: false, row: null }); }
+    var seq = ++rankInfo.seq;
+    if (!rankInfo.row) { rankInfo.loading = true; rankInfo.failed = false; renderRankChip(); }
+    return Promise.resolve(auth.fetchMyRank()).then(function (res) {
+      if (seq !== rankInfo.seq) return res || { ok: false, row: null };
+      rankInfo.loading = false;
+      if (res && res.ok && res.row) {
+        rankInfo.row = res.row;
+        rankInfo.failed = false;
+      } else {
+        rankInfo.failed = true;
+        if (res && res.code === 'sdk') notifyLeaderboardDown();
       }
-      authUser = res.user || null;
-      return res;
+      renderRankChip();
+      return res || { ok: false, row: null };
     }).catch(function () {
-      authChecked = true;
-      authUser = null;
-      return { ok: false, reason: 'error', user: null };
+      if (seq === rankInfo.seq) { rankInfo.loading = false; rankInfo.failed = true; renderRankChip(); }
+      return { ok: false, row: null };
     });
   }
 
@@ -1515,6 +1662,7 @@
     if (syncState.timer) { clearTimeout(syncState.timer); syncState.timer = null; }
     syncState.inFlight = false;
     syncState.pending = false;
+    syncState.promise = null;
     syncState.lastFailAt = 0;
     syncState.lastSent = null;
     playerEpoch += 1;
@@ -1528,19 +1676,46 @@
     }, Math.max(1000, delay || 60000));
   }
 
-  // Background sync: fire-and-forget, at most one retry per minute after a failure.
+  // Returning-player check: only a session AND an own players row count as valid.
+  function verifySavedPlayer() {
+    if (!authEnabled()) return Promise.resolve(false);
+    return Promise.resolve(auth.checkPlayer()).then(function (res) {
+      if (res && res.ok && res.configured && res.user && res.hasRow && getSavedPlayer()) {
+        authUser = res.user;
+        gate.hasRow = true;
+        authChecked = true;
+        return true;
+      }
+      authUser = null;
+      gate.hasRow = false;
+      authChecked = true;
+      if (res && res.code === 'sdk') notifyLeaderboardDown();
+      return false;
+    }).catch(function () {
+      authUser = null;
+      gate.hasRow = false;
+      authChecked = true;
+      return false;
+    });
+  }
+
+  // Background sync. Returns a promise resolving true when progress was sent.
+  // Never throws; failed syncs retry at most once a minute.
   function syncProgress(forceNow) {
-    if (!authEnabled() || !getSavedPlayer()) return;
+    if (!isActivePlayer()) return Promise.resolve(false);
     var now = Date.now();
     if (!forceNow && syncState.lastFailAt && now - syncState.lastFailAt < 60000) {
       scheduleSyncRetry(60000 - (now - syncState.lastFailAt));
-      return;
+      return Promise.resolve(false);
     }
-    if (syncState.inFlight) { syncState.pending = true; return; }
+    if (syncState.inFlight) {
+      syncState.pending = true;
+      return syncState.promise || Promise.resolve(false);
+    }
     var totals = localTotals();
     var prevLevel = syncState.lastSent ? syncState.lastSent.level : 0;
     var prevStars = syncState.lastSent ? syncState.lastSent.stars : 0;
-    if (syncState.lastSent && totals.level <= prevLevel && totals.stars <= prevStars) return;
+    if (syncState.lastSent && totals.level <= prevLevel && totals.stars <= prevStars) return Promise.resolve(false);
     // Progress only goes up: never send lower than what this session already sent.
     var sendLevel = Math.max(totals.level, prevLevel);
     var sendStars = Math.max(totals.stars, prevStars);
@@ -1550,13 +1725,13 @@
     var epoch = playerEpoch;
 
     function done(ok) {
-      if (epoch !== playerEpoch) return;   // player changed/removed mid-request
+      if (epoch !== playerEpoch) return false;
       syncState.inFlight = false;
       if (ok) {
         syncState.lastSent = { level: sendLevel, stars: sendStars };
         syncState.lastFailAt = 0;
         invalidateLeaderboard();
-        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
+        if (!$('leaderboard-modal').hidden) loadLeaderboard(true, false);
         if (!$('stats-modal').hidden) refreshProfile();
         if (syncState.pending) {
           syncState.pending = false;
@@ -1567,84 +1742,436 @@
         syncState.pending = false;
         scheduleSyncRetry(60000);
       }
+      return !!ok;
     }
 
-    auth.getSessionUser().then(function (res) {
-      if (epoch !== playerEpoch) return;
+    var promise = Promise.resolve(auth.getSessionUser()).then(function (res) {
+      if (epoch !== playerEpoch) return false;
       if (!res || !res.ok) {
         if (res && res.reason === 'sdk') notifyLeaderboardDown();
-        done(false);
-        return;
+        return done(false);
       }
       if (!res.user) {
-        // Saved nickname but no session: treat as guest ("Rejoin"); retry quietly later.
+        // Saved nickname but no session: stop treating this as an active player.
         authUser = null;
-        done(false);
-        return;
+        gate.hasRow = false;
+        return done(false);
       }
       authUser = res.user;
-      return auth.submitProgress(sendLevel, sendStars).then(function (r) {
-        done(!!(r && r.ok));
+      return Promise.resolve(auth.submitProgress(sendLevel, sendStars)).then(function (r) {
+        return done(!!(r && r.ok));
       });
-    }).catch(function () { done(false); });
+    }).catch(function () { return done(false); });
+    syncState.promise = promise;
+    promise.then(function () { if (syncState.promise === promise) syncState.promise = null; });
+    return promise;
   }
 
-  function renderProfileSection() {
-    var sec = $('profile-section');
-    if (!sec) return;
-    if (!authEnabled()) { sec.hidden = true; return; }
-    sec.hidden = false;
-    var saved = getSavedPlayer();
-    var asEl = $('profile-as');
-    var rankEl = $('profile-rank');
-    var del = $('btn-delete-profile');
-    var joinBtn = $('profile-join');
-    if (saved && authUser) {
-      asEl.textContent = 'Playing as ' + saved.nickname;
-      rankEl.textContent = 'Rank: …';
-      asEl.hidden = false;
-      rankEl.hidden = false;
-      del.hidden = false;
-      joinBtn.hidden = true;
-    } else if (saved) {
-      asEl.textContent = 'Playing as guest';
-      rankEl.textContent = 'Rejoin the leaderboard as ' + saved.nickname + '?';
-      asEl.hidden = false;
-      rankEl.hidden = false;
-      del.hidden = true;
-      joinBtn.hidden = false;
-      joinBtn.textContent = 'Rejoin';
-    } else {
-      asEl.textContent = 'Playing as guest';
-      rankEl.textContent = 'Join the leaderboard to see your rank.';
-      asEl.hidden = false;
-      rankEl.hidden = false;
-      del.hidden = true;
-      joinBtn.hidden = false;
-      joinBtn.textContent = 'Join the leaderboard';
+  /* --------------------------- after a level win ----------------------- */
+
+  function startRankAfterLevel() {
+    var prev = rankInfo.row && rankInfo.row.rank !== null && rankInfo.row.rank !== undefined
+      ? Number(rankInfo.row.rank) : null;
+    if (prev !== null && !isFinite(prev)) prev = null;
+    var ctx = { prev: prev, rank: null, ready: false };
+    resultRankCtx = ctx;
+    renderResultRank();
+    if (!isActivePlayer()) { ctx.ready = true; return; }
+    var p;
+    try { p = syncProgress(false); } catch (e) { p = Promise.resolve(false); }
+    Promise.resolve(p).then(function () {
+      if (resultRankCtx !== ctx) return;
+      return refreshRankChip().then(function (res) {
+        if (resultRankCtx !== ctx) return;
+        ctx.ready = true;
+        if (res && res.ok && res.row && res.row.rank !== null && res.row.rank !== undefined && isFinite(Number(res.row.rank))) {
+          ctx.rank = Number(res.row.rank);
+        }
+        renderResultRank();
+      });
+    }).catch(function () {
+      if (resultRankCtx !== ctx) return;
+      ctx.ready = true;
+      renderResultRank();
+    });
+  }
+
+  function renderResultRank() {
+    var node = $('result-rank');
+    if (!node) return;
+    var ctx = resultRankCtx;
+    if (state.mode !== 'levels' || !ctx || !ctx.ready || ctx.rank === null || ctx.rank === undefined) {
+      node.hidden = true;
+      node.textContent = '';
+      return;
+    }
+    var text = 'Rank #' + ctx.rank;
+    if (ctx.prev !== null && ctx.prev !== undefined && isFinite(ctx.prev) && ctx.rank < ctx.prev) {
+      text += ' ↑' + (ctx.prev - ctx.rank);
+    }
+    node.textContent = text;
+    node.hidden = false;
+  }
+
+  /* ---------------------------- name gate ------------------------------ */
+
+  function gateInputs() {
+    return {
+      overlay: $('name-gate'), input: $('gate-nickname'), terms: $('gate-terms'),
+      joinBtn: $('gate-join'), retryBtn: $('gate-retry'), skipBtn: $('gate-skip'),
+      hint: $('gate-hint'), error: $('gate-error'), details: $('gate-details'),
+      deleted: $('gate-deleted'), suggest: $('gate-suggest')
+    };
+  }
+
+  function gateFocusables() {
+    var root = $('name-gate');
+    if (!root) return [];
+    var nodes = root.querySelectorAll('button, input, a[href], [tabindex]:not([tabindex="-1"])');
+    return Array.prototype.slice.call(nodes).filter(function (n) {
+      if (n.disabled || n.hidden) return false;
+      var p = n;
+      while (p && p !== root) { if (p.hidden) return false; p = p.parentNode; }
+      return true;
+    });
+  }
+
+  function trapGateFocus(event) {
+    if (!gate.open || event.key !== 'Tab') return;
+    var list = gateFocusables();
+    if (!list.length) return;
+    var active = document.activeElement;
+    var idx = list.indexOf(active);
+    event.preventDefault();
+    if (idx === -1) { try { list[0].focus(); } catch (e) { /* ignore */ } return; }
+    var next = idx + (event.shiftKey ? -1 : 1);
+    if (next < 0) next = list.length - 1;
+    if (next >= list.length) next = 0;
+    try { list[next].focus(); } catch (e) { /* ignore */ }
+  }
+
+  function openGate(opts) {
+    opts = opts || {};
+    var g = gateInputs();
+    if (!g.overlay) return;
+    gate.open = true;
+    gate.busy = false;
+    gate.failures = opts.keepFailures ? gate.failures : 0;
+    gate.deleted = !!opts.deleted;
+    gate.skipUnlocked = !!opts.deleted || !!opts.skipUnlocked || gateSkippedThisVisit();
+    gate.hasRow = false;
+    if (g.input) { g.input.value = ''; g.input.setAttribute('aria-invalid', 'false'); }
+    if (g.terms) g.terms.checked = false;
+    setGateError('', '');
+    if (g.deleted) g.deleted.hidden = !gate.deleted;
+    if (g.joinBtn) { g.joinBtn.hidden = false; g.joinBtn.disabled = true; g.joinBtn.textContent = 'Join & play'; }
+    if (g.retryBtn) g.retryBtn.hidden = true;
+    if (g.skipBtn) g.skipBtn.hidden = !gate.skipUnlocked;
+    if (g.hint) {
+      g.hint.textContent = '3–16 characters: letters, digits, underscore and single spaces.';
+      g.hint.className = 'field-hint';
+    }
+    setBackgroundInert(true);
+    g.overlay.hidden = false;
+    if (!reduceMotion) { try { void g.overlay.offsetWidth; } catch (e) { /* ignore */ } }
+    g.overlay.classList.add('is-open');
+    renderRankChip();
+    setTimeout(function () {
+      if (gate.open && g.input) { try { g.input.focus(); } catch (e) { /* ignore */ } }
+    }, 30);
+  }
+
+  function closeGate() {
+    var g = gateInputs();
+    gate.open = false;
+    gate.busy = false;
+    if (g.overlay) {
+      g.overlay.classList.remove('is-open');
+      g.overlay.hidden = true;
+    }
+    setBackgroundInert(false);
+    renderRankChip();
+  }
+
+  function setGateError(message, details) {
+    var g = gateInputs();
+    if (g.error) {
+      if (message) { g.error.textContent = message; g.error.hidden = false; }
+      else { g.error.textContent = ''; g.error.hidden = true; }
+    }
+    if (g.details) {
+      if (details) { g.details.textContent = details; g.details.hidden = false; }
+      else { g.details.textContent = ''; g.details.hidden = true; }
     }
   }
 
-  function refreshProfile() {
-    if (!authEnabled()) { renderProfileSection(); return Promise.resolve(); }
-    renderProfileSection();
-    return refreshAuthState().then(function () {
-      renderProfileSection();
-      var saved = getSavedPlayer();
-      if (!saved || !authUser) return;
-      var rankEl = $('profile-rank');
-      return auth.fetchMyRank().then(function (res) {
-        var savedNow = getSavedPlayer();
-        if (!savedNow || savedNow.nickname !== saved.nickname || !authUser || !rankEl) return;
-        if (!res || !res.ok) {
-          if (res && res.code === 'sdk') notifyLeaderboardDown();
-          rankEl.textContent = FRIENDLY_LB;
-          return;
-        }
-        if (!res.row) { rankEl.textContent = 'Not ranked yet'; return; }
-        rankEl.textContent = 'Rank #' + res.row.rank;
+  function updateGateState() {
+    var g = gateInputs();
+    if (!g.input || !g.terms || !g.joinBtn) return null;
+    var raw = g.input.value;
+    var v = (auth && typeof auth.validateNickname === 'function')
+      ? auth.validateNickname(raw)
+      : { ok: false, message: 'Leaderboard unavailable' };
+    g.input.setAttribute('aria-invalid', raw.trim() && !v.ok ? 'true' : 'false');
+    if (g.hint) {
+      if (!raw.trim()) {
+        g.hint.textContent = '3–16 characters: letters, digits, underscore and single spaces.';
+        g.hint.className = 'field-hint';
+      } else if (!v.ok) {
+        g.hint.textContent = v.message;
+        g.hint.className = 'field-hint is-error';
+      } else {
+        g.hint.textContent = 'Looks good — your name cannot be changed later.';
+        g.hint.className = 'field-hint is-ok';
+      }
+    }
+    var canJoin = !!(v.ok && g.terms.checked && !gate.busy);
+    g.joinBtn.disabled = !canJoin;
+    if (g.retryBtn && !g.retryBtn.hidden) g.retryBtn.disabled = !canJoin;
+    return v;
+  }
+
+  // Resets the gate form back to the primary "Join & play" button.
+  function gateShowJoinButton() {
+    var g = gateInputs();
+    if (g.joinBtn) { g.joinBtn.hidden = false; g.joinBtn.textContent = 'Join & play'; }
+    if (g.retryBtn) g.retryBtn.hidden = true;
+    updateGateState();
+  }
+
+  function submitGate() {
+    var g = gateInputs();
+    if (!g.input || !g.terms || gate.busy || !gate.open) return;
+    var v = updateGateState();
+    if (!v || !v.ok || !g.terms.checked) return;
+    gate.busy = true;
+    setGateError('', '');
+    if (g.joinBtn) { g.joinBtn.hidden = false; g.joinBtn.disabled = true; g.joinBtn.textContent = 'Joining…'; }
+    if (g.retryBtn) g.retryBtn.hidden = true;
+    var savedBefore = getSavedPlayer();
+    var chosen = v.name;
+
+    function done(res) {
+      gate.busy = false;
+      if (g.joinBtn) g.joinBtn.textContent = 'Join & play';
+      if (res && res.ok) {
+        onGateJoined(res.nickname || chosen, res.user || null);
+        return;
+      }
+      var code = res && res.code;
+      if (code === 'taken') {
+        setGateError('That name is taken, try another', '');
+        gateShowJoinButton();
+        return;
+      }
+      if (code === 'invalid') {
+        setGateError((res && res.message) || 'Please choose a different name', '');
+        gateShowJoinButton();
+        return;
+      }
+      // Technical failure: friendly error + Details line + Try again.
+      var technical = !!(res && (res.technical === true || code === 'sdk' || code === 'auth' ||
+        code === 'error' || code === 'disabled' || !code));
+      if (!technical) {
+        // Unknown non-technical error: still keep the gate open without an exit.
+        setGateError((res && res.message) || FRIENDLY_LB, '');
+        gateShowJoinButton();
+        return;
+      }
+      gate.failures += 1;
+      var stage = (res && res.stage) || 'Join';
+      var detail = (res && res.detail) || 'Unknown error';
+      setGateError((res && res.message) || FRIENDLY_LB, 'Details: ' + stage + ' — ' + detail);
+      if (g.joinBtn) g.joinBtn.hidden = true;
+      if (g.retryBtn) { g.retryBtn.hidden = false; g.retryBtn.textContent = 'Try again'; g.retryBtn.disabled = false; }
+      if (gate.failures >= 2) {
+        gate.skipUnlocked = true;
+        if (g.skipBtn) g.skipBtn.hidden = false;
+      }
+      if (res && res.code === 'sdk') notifyLeaderboardDown();
+    }
+
+    var p;
+    try {
+      p = (auth && typeof auth.joinNickname === 'function')
+        ? auth.joinNickname(v.name, { fresh: !savedBefore })
+        : Promise.resolve({
+          ok: false, code: 'disabled', technical: true, stage: 'Config',
+          detail: 'auth.js is not loaded', message: FRIENDLY_LB
+        });
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    Promise.resolve(p).then(done, function (err) {
+      done({
+        ok: false, code: 'error', technical: true, stage: 'Join',
+        detail: (err && err.message) || String(err), message: FRIENDLY_LB
       });
+    });
+  }
+
+  function onGateJoined(nickname, user) {
+    clearGateSkipped();
+    savePlayer(nickname);
+    authUser = user || null;
+    gate.hasRow = true;
+    authChecked = true;
+    gate.deleted = false;
+    gate.failures = 0;
+    gate.skipUnlocked = false;
+    resetSync();
+    invalidateLeaderboard();
+    rankInfo.row = null;
+    rankInfo.failed = false;
+    closeGate();
+    showToast('You’re on the leaderboard as ' + nickname);
+    renderProfileSection();
+    maybeStartFirstTutorial();
+    // Send local progress with submit_progress, then refresh the rank chip.
+    Promise.resolve(syncProgress(true)).then(function () {
+      if (!isActivePlayer()) return;
+      return refreshRankChip();
     }).catch(function () {});
+    if (!$('stats-modal').hidden) refreshProfile();
+  }
+
+  function skipGate() {
+    if (!gate.open) return;
+    setGateSkipped();
+    authUser = null;
+    closeGate();
+    invalidateLeaderboard();
+    rankInfo.row = null;
+    renderRankChip();
+    maybeStartFirstTutorial();
+  }
+
+  function onGateInput() {
+    var g = gateInputs();
+    // Editing after a technical failure returns to the normal Join button.
+    if (g.retryBtn && !g.retryBtn.hidden) {
+      g.retryBtn.hidden = true;
+      if (g.joinBtn) g.joinBtn.hidden = false;
+      setGateError('', '');
+    }
+    updateGateState();
+  }
+
+  function initGate() {
+    var g = gateInputs();
+    if (!g.overlay) return;
+    if (g.input) {
+      g.input.addEventListener('input', onGateInput);
+      g.input.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); submitGate(); }
+      });
+    }
+    if (g.terms) g.terms.addEventListener('change', function () { updateGateState(); });
+    if (g.joinBtn) g.joinBtn.addEventListener('click', submitGate);
+    if (g.retryBtn) g.retryBtn.addEventListener('click', submitGate);
+    if (g.skipBtn) g.skipBtn.addEventListener('click', skipGate);
+    if (g.suggest) g.suggest.addEventListener('click', function () {
+      if (gate.busy) return;
+      var name = (auth && typeof auth.suggestNickname === 'function')
+        ? auth.suggestNickname()
+        : 'NeonOwl' + (Math.floor(Math.random() * 90) + 10);
+      if (g.input) {
+        g.input.value = name;
+        onGateInput();
+        try { g.input.focus(); } catch (e) { /* ignore */ }
+      }
+    });
+    Array.prototype.slice.call(g.overlay.querySelectorAll('a')).forEach(function (a) {
+      a.addEventListener('click', function (e) { e.stopPropagation(); });
+    });
+    // Backdrop clicks do nothing while the gate is open.
+    g.overlay.addEventListener('click', function (e) {
+      if (e.target === g.overlay) e.stopPropagation();
+    });
+  }
+
+  // Decides on load whether the name gate is required. Returning players with
+  // a valid session + players row + saved nickname go straight to the game.
+  function startGateFlow() {
+    if (gateSkippedThisVisit()) {
+      authUser = null;
+      renderRankChip();
+      maybeStartFirstTutorial();
+      return;
+    }
+    var saved = getSavedPlayer();
+    if (!authEnabled() || !saved) {
+      openGate({});
+      return;
+    }
+    gate.checking = true;
+    setBackgroundInert(true);
+    var settled = false;
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      gate.checking = false;
+      if (gateCheckTimer) { clearTimeout(gateCheckTimer); gateCheckTimer = null; }
+      if (ok && getSavedPlayer() && isActivePlayer()) {
+        setBackgroundInert(false);
+        renderRankChip();          // 🏆 … while the rank loads
+        refreshRankChip();
+        syncProgress(false);
+        maybeStartFirstTutorial();
+      } else {
+        openGate({});
+      }
+    }
+    // Never lock the board for long while the returning-player check runs.
+    gateCheckTimer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      gate.checking = false;
+      openGate({});
+    }, 6000);
+    verifySavedPlayer().then(function (ok) { finish(ok); }, function () { finish(false); });
+  }
+
+  // Shows the first-visit tutorial once the player is actually in the game.
+  function maybeStartFirstTutorial() {
+    if (gate.open) return;
+    if (storeGet('seenTutorial', false)) return;
+    if (tut) return;
+    startTutorial();
+  }
+
+  // Reopens the gate from the Ranks screen / Stats profile.
+  function reopenGate() {
+    ['leaderboard-modal', 'stats-modal', 'levels-modal', 'delete-modal'].forEach(function (id) {
+      var ov = $(id);
+      if (ov) { ov.classList.remove('is-open'); ov.hidden = true; }
+    });
+    stopRanksTimer();
+    updateNavActive();
+    openGate({ skipUnlocked: gateSkippedThisVisit() });
+  }
+
+  /* ----------------------------- ranks sheet --------------------------- */
+
+  function stopRanksTimer() {
+    if (leaderboard.timer) { clearTimeout(leaderboard.timer); leaderboard.timer = null; }
+  }
+
+  function scheduleRanksTimer() {
+    stopRanksTimer();
+    if ($('leaderboard-modal').hidden) return;
+    leaderboard.timer = setTimeout(function () {
+      leaderboard.timer = null;
+      if ($('leaderboard-modal').hidden || gate.open) return;
+      loadLeaderboard(true, false);
+    }, RANKS_REFRESH_MS);
+  }
+
+  function rankLabel(rank) {
+    if (rank === 1) return '🥇';
+    if (rank === 2) return '🥈';
+    if (rank === 3) return '🥉';
+    return String(rank);
   }
 
   function lbRowEl(row, isMe, pinned) {
@@ -1654,7 +2181,7 @@
     if (row.rank !== undefined && row.rank !== null && row.rank !== '') div.setAttribute('data-rank', String(row.rank));
     var rank = document.createElement('span');
     rank.className = 'lb-rank';
-    rank.textContent = row.rank !== undefined && row.rank !== null && row.rank !== '' ? String(row.rank) : '—';
+    rank.textContent = row.rank !== undefined && row.rank !== null && row.rank !== '' ? rankLabel(Number(row.rank)) : '—';
     var name = document.createElement('span');
     name.className = 'lb-name';
     name.textContent = row.nickname || '';
@@ -1664,291 +2191,311 @@
       you.textContent = 'You';
       name.appendChild(you);
     }
-    var level = document.createElement('span');
-    level.className = 'lb-level';
-    level.textContent = String(row.highest_level || 0);
     var stars = document.createElement('span');
     stars.className = 'lb-stars';
-    stars.textContent = String(row.total_stars || 0);
+    stars.textContent = '⭐ ' + String(row.total_stars || 0);
+    var level = document.createElement('span');
+    level.className = 'lb-level';
+    level.textContent = 'Lv ' + String(row.highest_level || 0);
     div.appendChild(rank);
     div.appendChild(name);
-    div.appendChild(level);
     div.appendChild(stars);
+    div.appendChild(level);
     div.setAttribute('aria-label', 'Rank ' + (row.rank !== undefined && row.rank !== null ? row.rank : 'unranked') +
-      ', ' + (row.nickname || 'player') + ', level ' + (row.highest_level || 0) +
-      ', ' + (row.total_stars || 0) + ' stars' + (isMe ? ', you' : ''));
+      ', ' + (row.nickname || 'player') + ', ' + (row.total_stars || 0) + ' stars, level ' + (row.highest_level || 0) +
+      (isMe ? ', you' : ''));
     return div;
-  }
-
-  function lbMessage(text, isError) {
-    var list = $('lb-list');
-    var head = $('lb-head');
-    if (head) head.hidden = true;
-    if (!list) return;
-    clear(list);
-    var p = document.createElement('p');
-    p.className = 'lb-msg' + (isError ? ' lb-msg--error' : '');
-    p.textContent = text;
-    list.appendChild(p);
   }
 
   function lbSetBanner() {
     var banner = $('lb-banner');
     if (!banner) return;
-    if (!authEnabled()) { banner.hidden = true; return; }
-    var saved = getSavedPlayer();
-    if (saved && authUser) { banner.hidden = true; return; }
-    var text = $('lb-banner-text');
-    var btn = $('lb-join-btn');
+    if (isActivePlayer()) { banner.hidden = true; return; }
     banner.hidden = false;
-    if (saved) {
-      text.textContent = 'Rejoin the leaderboard as ' + saved.nickname;
-      btn.textContent = 'Rejoin';
-    } else {
-      text.textContent = 'Join the leaderboard';
-      btn.textContent = 'Join';
-    }
+    var text = $('lb-banner-text');
+    if (text) text.textContent = 'Join to appear on the leaderboard';
+    var btn = $('lb-join-btn');
+    if (btn) { btn.hidden = false; btn.textContent = 'Join'; btn.disabled = false; }
   }
 
-  function lbRenderRows(rows, myRank, myRankError) {
+  function lbMessage(text, isError, withRetry) {
+    var list = $('lb-list');
+    var head = $('lb-head');
+    if (head) head.hidden = true;
+    if (!list) return;
+    clear(list);
+    var box = document.createElement('div');
+    box.className = 'lb-msg' + (isError ? ' lb-msg--error' : '');
+    var p = document.createElement('p');
+    p.textContent = text;
+    box.appendChild(p);
+    if (withRetry) {
+      var retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn btn--sm lb-retry';
+      retry.textContent = 'Retry';
+      retry.addEventListener('click', function () { loadLeaderboard(true, false); });
+      box.appendChild(retry);
+    }
+    list.appendChild(box);
+  }
+
+  function renderCount(count) {
+    var node = $('lb-count');
+    if (!node) return;
+    if (count === null || count === undefined || !isFinite(Number(count))) { node.hidden = true; return; }
+    var n = Math.max(0, Math.floor(Number(count)));
+    node.textContent = n + (n === 1 ? ' player' : ' players');
+    node.hidden = false;
+  }
+
+  function findMyRow(rows, saved) {
+    if (!saved) return null;
+    var nick = String(saved.nickname).toLowerCase();
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].nickname || '').toLowerCase() === nick) return rows[i];
+    }
+    return null;
+  }
+
+  function renderYouCard(myRank, myRowInTop) {
+    var card = $('lb-you-card');
+    if (!card) return;
+    if (!isActivePlayer() || (!myRank && !myRowInTop)) { card.hidden = true; return; }
+    var saved = getSavedPlayer();
+    var row = myRank || myRowInTop;
+    card.hidden = false;
+    var r = $('lb-you-rank');
+    var n = $('lb-you-name');
+    var s = $('lb-you-stats');
+    if (r) r.textContent = row.rank !== undefined && row.rank !== null ? '#' + row.rank : '#—';
+    if (n) n.textContent = row.nickname || (saved && saved.nickname) || '';
+    if (s) s.textContent = '⭐ ' + (Number(row.total_stars) || 0) + ' · Lv ' + (Number(row.highest_level) || 0);
+  }
+
+  // Rows + You card + pinned own row when outside the top 100.
+  function lbRenderRows(rows, myRank, myRankError, scrollToMe, myRowInTop) {
     var list = $('lb-list');
     var head = $('lb-head');
     var refresh = $('lb-refresh');
     if (refresh) refresh.disabled = false;
     if (!list) return;
-    clear(list);
-    if (head) head.hidden = !rows.length;
+    renderYouCard(myRank, myRowInTop);
     if (!rows.length) {
-      var empty = document.createElement('p');
-      empty.className = 'lb-msg';
-      empty.textContent = 'No players yet, be the first!';
-      list.appendChild(empty);
+      lbMessage('No players yet, be the first!', false);
+      return;
     }
+    clear(list);
+    if (head) head.hidden = false;
     var saved = getSavedPlayer();
-    var active = !!(saved && authUser);
-    var myNick = active ? saved.nickname.toLowerCase() : '';
+    var active = isActivePlayer();
+    var myNick = (active && saved) ? String(saved.nickname).toLowerCase() : '';
     var foundMe = false;
     rows.forEach(function (row) {
-      var isMe = !!myNick && String(row.nickname).toLowerCase() === myNick;
+      var isMe = !!myNick && String(row.nickname || '').toLowerCase() === myNick;
       if (isMe) foundMe = true;
       list.appendChild(lbRowEl(row, isMe, false));
     });
-    if (!active || foundMe) return;
-    if (myRank && myRank.nickname) {
-      var note = document.createElement('p');
-      note.className = 'lb-pin-note';
-      note.textContent = 'Your rank';
-      list.appendChild(note);
-      list.appendChild(lbRowEl({
-        rank: myRank.rank,
-        nickname: myRank.nickname || saved.nickname,
-        highest_level: myRank.highest_level || 0,
-        total_stars: myRank.total_stars || 0
-      }, true, true));
-    } else if (myRankError) {
-      var errNote = document.createElement('p');
-      errNote.className = 'lb-note';
-      errNote.textContent = 'Couldn’t load your rank right now.';
-      list.appendChild(errNote);
+    if (active && !foundMe) {
+      if (myRank && myRank.nickname) {
+        var note = document.createElement('p');
+        note.className = 'lb-pin-note';
+        note.textContent = 'Your rank';
+        list.appendChild(note);
+        list.appendChild(lbRowEl({
+          rank: myRank.rank,
+          nickname: myRank.nickname || (saved && saved.nickname) || '',
+          highest_level: myRank.highest_level || 0,
+          total_stars: myRank.total_stars || 0
+        }, true, true));
+      } else if (myRankError) {
+        var errNote = document.createElement('p');
+        errNote.className = 'lb-note';
+        errNote.textContent = 'Couldn’t load your rank right now.';
+        list.appendChild(errNote);
+      }
     }
-  }
-
-  function renderLeaderboardComingSoon() {
-    var banner = $('lb-banner');
-    var refresh = $('lb-refresh');
-    var sub = $('lb-sub');
-    if (banner) banner.hidden = true;
-    if (refresh) refresh.hidden = true;
-    if (sub) sub.hidden = true;
-    lbMessage('Leaderboard coming soon', false);
+    if (scrollToMe) {
+      var meRow = list.querySelector('.lb-row.is-me');
+      if (meRow) {
+        try {
+          if (meRow.scrollIntoView) meRow.scrollIntoView({ block: 'center' });
+          else list.scrollTop = Math.max(0, meRow.offsetTop - list.clientHeight / 2);
+        } catch (e) { /* ignore */ }
+      }
+    }
   }
 
   function renderLeaderboardLoading() {
     var refresh = $('lb-refresh');
-    var sub = $('lb-sub');
     if (refresh) { refresh.hidden = false; refresh.disabled = true; }
-    if (sub) {
-      sub.hidden = false;
-      sub.textContent = 'Best levels and stars from QUIVER players';
+    var head = $('lb-head');
+    if (head) head.hidden = true;
+    var list = $('lb-list');
+    if (!list) return;
+    clear(list);
+    var wrap = document.createElement('div');
+    wrap.className = 'lb-skel-wrap';
+    wrap.setAttribute('aria-hidden', 'true');
+    for (var i = 0; i < 8; i++) {
+      var r = document.createElement('div');
+      r.className = 'lb-skel';
+      wrap.appendChild(r);
     }
-    lbMessage('Loading…', false);
+    list.appendChild(wrap);
+    var sr = document.createElement('p');
+    sr.className = 'sr-only';
+    sr.textContent = 'Loading…';
+    list.appendChild(sr);
   }
 
   function renderLeaderboardError() {
     var refresh = $('lb-refresh');
     if (refresh) { refresh.hidden = false; refresh.disabled = false; }
-    lbMessage(FRIENDLY_LB, true);
+    var card = $('lb-you-card');
+    if (card) card.hidden = true;
+    renderCount(null);
+    lbMessage(FRIENDLY_LB, true, true);
   }
 
-  function loadLeaderboard(force) {
-    if (!authEnabled()) { renderLeaderboardComingSoon(); return; }
-    var seq = ++leaderboard.seq;
-    var refresh = $('lb-refresh');
-    if (refresh) refresh.hidden = false;
+  // Loads top 100 + player count + my rank. 20-second cache, Refresh forces.
+  function loadLeaderboard(force, scrollToMe) {
+    var overlay = $('leaderboard-modal');
+    if (!overlay || overlay.hidden) return;
     lbSetBanner();
+    var seq = ++leaderboard.seq;
     var now = Date.now();
     if (!force && leaderboard.cache && now - leaderboard.at < LB_TTL) {
-      if (refresh) refresh.disabled = false;
-      lbRenderRows(leaderboard.cache.rows, leaderboard.cache.myRank, leaderboard.cache.myRankError);
+      var refreshCached = $('lb-refresh');
+      if (refreshCached) refreshCached.disabled = false;
+      renderCount(leaderboard.cache.count);
+      lbRenderRows(leaderboard.cache.rows, leaderboard.cache.myRank, leaderboard.cache.myRankError,
+        !!scrollToMe, leaderboard.cache.myRowInTop);
+      scheduleRanksTimer();
       return;
     }
     renderLeaderboardLoading();
-    refreshAuthState().then(function (st) {
+    var refresh = $('lb-refresh');
+    if (refresh) refresh.hidden = false;
+    var countNode = $('lb-count');
+    if (countNode) countNode.hidden = true;
+    var card = $('lb-you-card');
+    if (card) card.hidden = true;
+
+    var lbPromise;
+    if (!authEnabled()) {
+      lbPromise = Promise.resolve({ ok: false, code: 'disabled', rows: [] });
+    } else {
+      lbPromise = Promise.all([
+        Promise.resolve(auth.fetchLeaderboard(100)).catch(function () { return { ok: false, rows: [] }; }),
+        Promise.resolve(auth.getPlayerCount()).catch(function () { return { ok: false, count: 0 }; }),
+        (isActivePlayer()
+          ? Promise.resolve(auth.fetchMyRank()).catch(function () { return { ok: false, row: null }; })
+          : Promise.resolve({ ok: true, row: null }))
+      ]).then(function (arr) {
+        return {
+          ok: !!(arr[0] && arr[0].ok),
+          lbRes: arr[0],
+          rows: (arr[0] && arr[0].rows) || [],
+          countRes: arr[1],
+          rankRes: arr[2]
+        };
+      });
+    }
+    Promise.resolve(lbPromise).then(function (out) {
       if (seq !== leaderboard.seq) return;
-      lbSetBanner();
-      if (st && st.ok === false && st.reason === 'sdk') {
+      if (overlay.hidden) return;
+      if (!out || !out.ok) {
+        if (out && out.lbRes && out.lbRes.code === 'sdk') notifyLeaderboardDown();
         renderLeaderboardError();
+        scheduleRanksTimer();
         return;
       }
-      return auth.fetchLeaderboard(50).then(function (res) {
-        if (seq !== leaderboard.seq) return;
-        if (!res || !res.ok) {
-          if (res && res.code === 'sdk') notifyLeaderboardDown();
-          renderLeaderboardError();
-          return;
-        }
-        var rows = res.rows || [];
-        var saved = getSavedPlayer();
-        var active = !!(saved && authUser);
-        var myNick = active ? saved.nickname.toLowerCase() : '';
-        var inTop = !!myNick && rows.some(function (r) {
-          return String(r.nickname).toLowerCase() === myNick;
-        });
-        var needRank = !!(active && !inTop);
-        var rankPromise = needRank ? auth.fetchMyRank() : Promise.resolve({ ok: true, row: null });
-        return rankPromise.then(function (rankRes) {
-          if (seq !== leaderboard.seq) return;
-          var myRank = null;
-          var myRankError = false;
-          if (needRank) {
-            if (rankRes && rankRes.ok) myRank = rankRes.row;
-            else {
-              myRankError = true;
-              if (rankRes && rankRes.code === 'sdk') notifyLeaderboardDown();
-            }
-          }
-          leaderboard.cache = { rows: rows, myRank: myRank, myRankError: myRankError };
-          leaderboard.at = Date.now();
-          lbRenderRows(rows, myRank, myRankError);
-        });
-      });
+      var rows = out.rows || [];
+      var count = (out.countRes && out.countRes.ok) ? out.countRes.count : null;
+      var myRank = (out.rankRes && out.rankRes.ok) ? out.rankRes.row : null;
+      var myRankError = !(out.rankRes && out.rankRes.ok);
+      if (myRankError && out.rankRes && out.rankRes.code === 'sdk') notifyLeaderboardDown();
+      var saved = getSavedPlayer();
+      var myRow = findMyRow(rows, saved);
+      leaderboard.cache = { rows: rows, myRank: myRank, myRankError: myRankError, count: count, myRowInTop: myRow };
+      leaderboard.at = Date.now();
+      renderCount(count);
+      lbRenderRows(rows, myRank, myRankError, !!scrollToMe, myRow);
+      scheduleRanksTimer();
+      if (myRank && isActivePlayer()) {
+        rankInfo.row = myRank;
+        rankInfo.failed = false;
+        renderRankChip();
+      }
     }).catch(function () {
       if (seq !== leaderboard.seq) return;
       renderLeaderboardError();
+      scheduleRanksTimer();
     });
   }
 
   function openLeaderboard() {
-    openModal('leaderboard-modal');
-    if (!authEnabled()) { renderLeaderboardComingSoon(); return; }
-    loadLeaderboard(false);
-  }
-
-  function setJoinError(message) {
-    var err = $('join-error');
-    if (!err) return;
-    if (message) {
-      err.textContent = message;
-      err.hidden = false;
-    } else {
-      err.textContent = '';
-      err.hidden = true;
-    }
-  }
-
-  function updateJoinState() {
-    var input = $('join-nickname');
-    var hint = $('join-nickname-hint');
-    var terms = $('join-terms');
-    var btn = $('join-submit');
-    if (!input || !hint || !terms || !btn) return null;
-    var raw = input.value;
-    var v = (auth && typeof auth.validateNickname === 'function')
-      ? auth.validateNickname(raw)
-      : { ok: false, message: 'Leaderboard unavailable' };
-    input.setAttribute('aria-invalid', raw.trim() && !v.ok ? 'true' : 'false');
-    if (!raw.trim()) {
-      hint.textContent = '3–16 characters: letters, digits, underscore and single spaces.';
-      hint.className = 'field-hint';
-    } else if (!v.ok) {
-      hint.textContent = v.message;
-      hint.className = 'field-hint is-error';
-    } else {
-      hint.textContent = 'Looks good — your name cannot be changed later.';
-      hint.className = 'field-hint is-ok';
-    }
-    btn.disabled = !(v.ok && terms.checked && !joinBusy);
-    return v;
-  }
-
-  function openJoin(prefill) {
-    if (!authEnabled()) return;
-    joinBusy = false;
-    var input = $('join-nickname');
-    var terms = $('join-terms');
-    var btn = $('join-submit');
-    if (!input || !terms || !btn) return;
-    input.value = typeof prefill === 'string' ? prefill : '';
-    terms.checked = false;
-    btn.textContent = 'Join';
-    setJoinError('');
-    updateJoinState();
-    openModal('join-modal');
-    try { input.focus(); } catch (e) { /* ignore */ }
-  }
-
-  function submitJoin() {
-    if (joinBusy || !authEnabled()) return;
-    var v = updateJoinState();
-    var terms = $('join-terms');
-    if (!v || !v.ok || !terms || !terms.checked) return;
-    if (getSavedPlayer() && authUser) {
-      closeModal($('join-modal'));
-      showToast('You’re already on the leaderboard');
-      return;
-    }
-    var savedBefore = getSavedPlayer();
-    joinBusy = true;
-    setJoinError('');
-    var btn = $('join-submit');
-    btn.disabled = true;
-    btn.textContent = 'Joining…';
-    auth.joinNickname(v.name, { fresh: !savedBefore }).then(function (res) {
-      joinBusy = false;
-      btn.textContent = 'Join';
-      if (res && res.ok) {
-        savePlayer(res.nickname || v.name);
-        authUser = res.user || null;
-        authChecked = true;
-        resetSync();
-        invalidateLeaderboard();
-        closeModal($('join-modal'));
-        var nick = res.nickname || v.name;
-        showToast('You’re on the leaderboard as ' + nick);
-        renderProfileSection();
-        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
-        syncProgress(true);   // immediately send local level + stars
-        if (!$('stats-modal').hidden) refreshProfile();
-      } else {
-        var code = res && res.code;
-        var msg = code === 'taken' ? 'That name is taken, try another'
-          : code === 'invalid' ? (res.message || 'Please choose a different name')
-          : (res && res.message) || FRIENDLY_LB;
-        if (code === 'sdk' || code === 'auth' || code === 'error') notifyLeaderboardDown();
-        setJoinError(msg);
-        updateJoinState();
-        if (!$('leaderboard-modal').hidden) lbSetBanner();
-      }
-    }).catch(function () {
-      joinBusy = false;
-      btn.textContent = 'Join';
-      setJoinError(FRIENDLY_LB);
-      updateJoinState();
+    if (gate.open) return;
+    var overlay = $('leaderboard-modal');
+    if (!overlay) return;
+    ['stats-modal', 'levels-modal', 'archive-modal', 'help-modal'].forEach(function (id) {
+      var ov = $(id);
+      if (ov && !ov.hidden) closeModal(ov);
     });
+    openModal('leaderboard-modal');
+    lbSetBanner();
+    loadLeaderboard(false, true);
   }
+
+  /* ----------------------------- stats profile ------------------------- */
+
+  function renderProfileSection() {
+    var sec = $('profile-section');
+    if (!sec) return;
+    var saved = getSavedPlayer();
+    if (!authEnabled() && !saved) { sec.hidden = true; return; }
+    sec.hidden = false;
+    var asEl = $('profile-as');
+    var rankEl = $('profile-rank');
+    var del = $('btn-delete-profile');
+    var joinBtn = $('profile-join');
+    if (saved && isActivePlayer()) {
+      asEl.textContent = 'Playing as ' + saved.nickname;
+      rankEl.textContent = rankInfo.row && rankInfo.row.rank !== null && rankInfo.row.rank !== undefined
+        ? 'Rank #' + rankInfo.row.rank : 'Rank: …';
+      asEl.hidden = false;
+      rankEl.hidden = false;
+      del.hidden = false;
+      joinBtn.hidden = true;
+    } else {
+      asEl.textContent = 'Playing without the leaderboard';
+      rankEl.textContent = 'Join to appear on the leaderboard.';
+      asEl.hidden = false;
+      rankEl.hidden = false;
+      del.hidden = true;
+      joinBtn.hidden = false;
+      joinBtn.textContent = 'Join the leaderboard';
+    }
+  }
+
+  function refreshProfile() {
+    renderProfileSection();
+    if (!isActivePlayer()) return Promise.resolve();
+    return refreshRankChip().then(function () {
+      renderProfileSection();
+      var rankEl = $('profile-rank');
+      var saved = getSavedPlayer();
+      if (rankEl && saved && rankInfo.row && rankInfo.row.rank !== null && rankInfo.row.rank !== undefined) {
+        rankEl.textContent = 'Rank #' + rankInfo.row.rank;
+      }
+    }).catch(function () {});
+  }
+
+  /* ----------------------------- delete profile ------------------------ */
 
   function openDeleteConfirm() {
-    if (!getSavedPlayer() || !authEnabled()) return;
+    if (gate.open || !getSavedPlayer() || !isActivePlayer()) return;
     deleteBusy = false;
     var btn = $('btn-delete-yes');
     if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
@@ -1960,19 +2507,28 @@
     deleteBusy = true;
     var btn = $('btn-delete-yes');
     if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
-    auth.deleteProfile().then(function (res) {
+    Promise.resolve(auth.deleteProfile()).then(function (res) {
       deleteBusy = false;
       if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
       if (res && res.ok) {
         removeSavedPlayer();
         authUser = null;
+        gate.hasRow = false;
         authChecked = true;
+        rankInfo.row = null;
+        rankInfo.failed = false;
         resetSync();
         invalidateLeaderboard();
-        closeModal($('delete-modal'));
+        stopRanksTimer();
+        ['delete-modal', 'stats-modal', 'leaderboard-modal', 'levels-modal', 'help-modal'].forEach(function (id) {
+          var ov = $(id);
+          if (ov) { ov.classList.remove('is-open'); ov.hidden = true; }
+        });
         showToast('Leaderboard profile deleted');
+        clearGateSkipped();
+        updateNavActive();
+        openGate({ deleted: true, skipUnlocked: true });
         renderProfileSection();
-        if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
       } else {
         var msg = (res && res.message) || FRIENDLY_LB;
         if (res && res.code === 'sdk') notifyLeaderboardDown();
@@ -1985,28 +2541,10 @@
     });
   }
 
-  function initNotice() {
-    var bar = $('storage-notice');
-    if (!bar) return;
-    if (v2Get('noticeSeen', false)) {
-      bar.hidden = true;
-      document.body.classList.remove('has-notice');
-      return;
-    }
-    bar.hidden = false;
-    document.body.classList.add('has-notice');
-  }
-
-  function dismissNotice() {
-    v2Set('noticeSeen', true);
-    var bar = $('storage-notice');
-    if (bar) bar.hidden = true;
-    document.body.classList.remove('has-notice');
-  }
-
   /* ------------------------------ levels map --------------------------- */
 
   function openLevels() {
+    if (gate.open) return;
     var prog = getLevelProgress();
     var top = prog.highest + 1;
     var grid = $('level-grid');
@@ -2037,6 +2575,7 @@
   /* ------------------------------- archive ----------------------------- */
 
   function openArchive() {
+    if (gate.open) return;
     var list = $('archive-list');
     var todayNum = paddedNumber(state.today);
     clear(list);
@@ -2104,6 +2643,9 @@
 
   // Load level `n` (clamped to the unlocked range 1..highest+1).
   function loadLevel(n) {
+    resultRankCtx = null;
+    var rankNode = $('result-rank');
+    if (rankNode) rankNode.hidden = true;
     var top = maxUnlocked();
     var level = Math.max(1, Math.min(top, Math.floor(n) || 1));
     state.mode = 'levels';
@@ -2129,6 +2671,9 @@
 
   // Load the Daily for `dateKey` (today, or an archive day).
   function loadDaily(dateKey, archive) {
+    resultRankCtx = null;
+    var rankNode = $('result-rank');
+    if (rankNode) rankNode.hidden = true;
     var key = dateKey || state.today;
     state.today = todayKey();
     state.mode = 'daily';
@@ -2331,6 +2876,7 @@
     var tabs = el.tabs.querySelectorAll('.tab[data-mode]');
     Array.prototype.slice.call(tabs).forEach(function (btn) {
       btn.addEventListener('click', function () {
+        if (gate.open) return;
         var mode = btn.getAttribute('data-mode');
         if (mode === state.mode && !state.archive) return;
         setMode(mode);
@@ -2340,6 +2886,7 @@
     var grid = $('level-grid');
     if (grid) {
       grid.addEventListener('click', function (event) {
+        if (gate.open) return;
         var cell = event.target;
         while (cell && cell !== grid && !(cell.classList && cell.classList.contains('level-cell'))) cell = cell.parentNode;
         if (!cell || cell === grid) return;
@@ -2353,59 +2900,37 @@
     $('btn-undo').addEventListener('click', undo);
     $('btn-hint').addEventListener('click', useHint);
     $('btn-restart').addEventListener('click', openRestartConfirm);
-    $('btn-help').addEventListener('click', function () { openModal('help-modal'); });
+    var helpBtn = $('btn-help');
+    if (helpBtn) helpBtn.addEventListener('click', function () { if (!gate.open) openModal('help-modal'); });
     var soundBtn = $('btn-sound');
     if (soundBtn) soundBtn.addEventListener('click', toggleSound);
-    $('btn-levels').addEventListener('click', openLevels);
-    $('btn-leaderboard').addEventListener('click', openLeaderboard);
-    $('btn-stats').addEventListener('click', openStats);
     $('btn-archive').addEventListener('click', openArchive);
     $('btn-today').addEventListener('click', backToToday);
     $('btn-share').addEventListener('click', shareResult);
+    var rankChip = $('rank-chip');
+    if (rankChip) rankChip.addEventListener('click', function () {
+      if (gate.open) return;
+      if (isNoLeaderboardMode()) reopenGate();
+      else openLeaderboard();
+    });
+
+    initNav();
+    initGate();
 
     var lbRefresh = $('lb-refresh');
-    if (lbRefresh) lbRefresh.addEventListener('click', function () { loadLeaderboard(true); });
+    if (lbRefresh) lbRefresh.addEventListener('click', function () { loadLeaderboard(true, false); });
     var lbJoin = $('lb-join-btn');
-    if (lbJoin) lbJoin.addEventListener('click', function () {
-      var saved = getSavedPlayer();
-      openJoin(saved && !authUser ? saved.nickname : '');
-    });
-    var joinInput = $('join-nickname');
-    if (joinInput) joinInput.addEventListener('input', function () {
-      setJoinError('');
-      updateJoinState();
-    });
-    var joinTerms = $('join-terms');
-    if (joinTerms) joinTerms.addEventListener('change', function () {
-      updateJoinState();
-    });
-    var joinSubmit = $('join-submit');
-    if (joinSubmit) joinSubmit.addEventListener('click', submitJoin);
-    var joinLinks = document.querySelectorAll('#join-modal a');
-    Array.prototype.slice.call(joinLinks).forEach(function (a) {
-      a.addEventListener('click', function (e) { e.stopPropagation(); });
-    });
+    if (lbJoin) lbJoin.addEventListener('click', function () { if (!gate.open) reopenGate(); });
     var profileJoin = $('profile-join');
-    if (profileJoin) profileJoin.addEventListener('click', function () {
-      var saved = getSavedPlayer();
-      openJoin(saved && !authUser ? saved.nickname : '');
-    });
+    if (profileJoin) profileJoin.addEventListener('click', function () { if (!gate.open) reopenGate(); });
     var deleteProfile = $('btn-delete-profile');
     if (deleteProfile) deleteProfile.addEventListener('click', openDeleteConfirm);
     var deleteYes = $('btn-delete-yes');
     if (deleteYes) deleteYes.addEventListener('click', confirmDeleteProfile);
-    var noticeOk = $('notice-ok');
-    if (noticeOk) noticeOk.addEventListener('click', dismissNotice);
 
     // Two tabs: keep state in sync when another tab changes storage.
     window.addEventListener('storage', function (event) {
       if (!event || !event.key) return;
-      if (event.key === PREFIX2 + 'noticeSeen' && event.newValue) {
-        var bar = $('storage-notice');
-        if (bar) bar.hidden = true;
-        document.body.classList.remove('has-notice');
-        return;
-      }
       if (event.key === PREFIX2 + 'levels') {
         if (!$('stats-modal').hidden) fillStats();
         invalidateLeaderboard();
@@ -2414,12 +2939,9 @@
       if (event.key !== PREFIX2 + 'player') return;
       authUser = null;
       authChecked = false;
+      gate.hasRow = false;
       invalidateLeaderboard();
-      if (!$('join-modal').hidden && getSavedPlayer()) {
-        closeModal($('join-modal'));
-        showToast('You’re on the leaderboard as ' + getSavedPlayer().nickname);
-      }
-      if (!$('leaderboard-modal').hidden) loadLeaderboard(false);
+      if (!$('leaderboard-modal').hidden) loadLeaderboard(true, false);
       if (!$('stats-modal').hidden) refreshProfile();
     });
     $('btn-replay-tutorial').addEventListener('click', function () {
@@ -2434,6 +2956,7 @@
       btn.addEventListener('click', function () {
         var overlay = btn;
         while (overlay && !overlay.classList.contains('overlay')) overlay = overlay.parentNode;
+        if (overlay && overlay.id === 'name-gate') return; // gate is never dismissible
         closeModal(overlay);
       });
     });
@@ -2448,6 +2971,12 @@
     });
 
     document.addEventListener('keydown', function (event) {
+      if (gate.open) {
+        // Gate is modal: trap Tab, ignore Escape/backdrop and all game shortcuts.
+        if (event.key === 'Tab') { trapGateFocus(event); return; }
+        if (event.key === 'Escape') { event.preventDefault(); return; }
+        return;
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       var tag = (event.target && event.target.tagName || '').toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
@@ -2519,19 +3048,17 @@
     }
 
     initParticles();
-    initNotice();
     renderSoundButton();
     wire();
     setMode('levels');
-    if (authEnabled() && getSavedPlayer()) syncProgress(false);
+    renderRankChip();
+    startGateFlow();        // required name gate, or returning-player check
     if (debugMode()) runDebug();
     updateCountdown();
     setInterval(tickDay, 60000);
     setInterval(function () {
       if (!$('result-modal').hidden) updateCountdown();
     }, 1000);
-
-    if (!storeGet('seenTutorial', false)) startTutorial();
   }
 
   boot();
