@@ -203,6 +203,7 @@
   /* --------------------------- leaderboard state ----------------------- */
 
   var LB_TTL = 60000;
+  var FRIENDLY_LB = 'Could not reach the leaderboard. Try again.';   // mirrors auth.js FRIENDLY
   var authUser = null;          // Supabase user for the saved player, or null
   var authChecked = false;
   var leaderboard = { cache: null, at: 0, seq: 0 };
@@ -1478,7 +1479,7 @@
     var now = Date.now();
     if (now - downToastAt < 4000) return;   // avoid double toasts from one action
     downToastAt = now;
-    showToast('Leaderboard unavailable right now — keep playing!', null, null, 2600);
+    showToast(FRIENDLY_LB, null, null, 2600);
   }
 
   // Checks the saved Supabase session. No saved player => plain guest, no SDK load.
@@ -1637,7 +1638,7 @@
         if (!savedNow || savedNow.nickname !== saved.nickname || !authUser || !rankEl) return;
         if (!res || !res.ok) {
           if (res && res.code === 'sdk') notifyLeaderboardDown();
-          rankEl.textContent = 'Rank unavailable right now';
+          rankEl.textContent = FRIENDLY_LB;
           return;
         }
         if (!res.row) { rankEl.textContent = 'Not ranked yet'; return; }
@@ -1720,7 +1721,7 @@
     if (!rows.length) {
       var empty = document.createElement('p');
       empty.className = 'lb-msg';
-      empty.textContent = 'No players yet — be the first!';
+      empty.textContent = 'No players yet, be the first!';
       list.appendChild(empty);
     }
     var saved = getSavedPlayer();
@@ -1776,7 +1777,7 @@
   function renderLeaderboardError() {
     var refresh = $('lb-refresh');
     if (refresh) { refresh.hidden = false; refresh.disabled = false; }
-    lbMessage('Could not load leaderboard. Try again.', true);
+    lbMessage(FRIENDLY_LB, true);
   }
 
   function loadLeaderboard(force) {
@@ -1932,9 +1933,8 @@
         var code = res && res.code;
         var msg = code === 'taken' ? 'That name is taken, try another'
           : code === 'invalid' ? (res.message || 'Please choose a different name')
-          : code === 'sdk' ? 'Could not load the leaderboard. Check your connection and try again.'
-          : 'Could not join right now. Try again.';
-        if (code === 'sdk') notifyLeaderboardDown();
+          : (res && res.message) || FRIENDLY_LB;
+        if (code === 'sdk' || code === 'auth' || code === 'error') notifyLeaderboardDown();
         setJoinError(msg);
         updateJoinState();
         if (!$('leaderboard-modal').hidden) lbSetBanner();
@@ -1942,7 +1942,7 @@
     }).catch(function () {
       joinBusy = false;
       btn.textContent = 'Join';
-      setJoinError('Could not join right now. Try again.');
+      setJoinError(FRIENDLY_LB);
       updateJoinState();
     });
   }
@@ -1974,16 +1974,14 @@
         renderProfileSection();
         if (!$('leaderboard-modal').hidden) loadLeaderboard(true);
       } else {
-        var msg = res && res.code === 'sdk'
-          ? 'Could not load the leaderboard. Check your connection and try again.'
-          : 'Could not delete your profile right now. Try again.';
+        var msg = (res && res.message) || FRIENDLY_LB;
         if (res && res.code === 'sdk') notifyLeaderboardDown();
         showToast(msg);
       }
     }).catch(function () {
       deleteBusy = false;
       if (btn) { btn.disabled = false; btn.textContent = 'Delete'; }
-      showToast('Could not delete your profile right now. Try again.');
+      showToast(FRIENDLY_LB);
     });
   }
 
@@ -2496,6 +2494,20 @@
 
   /* --------------------------------- boot ------------------------------ */
 
+  function debugMode() {
+    try {
+      return /[?&]debug=1(?:&|$)/.test((window.location && window.location.search) || '');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ?debug=1: print config / SDK / session / get_leaderboard(3) to the console (never the key).
+  function runDebug() {
+    if (auth && typeof auth.debugLeaderboard === 'function') auth.debugLeaderboard();
+    else console.warn('[QUIVER debug] auth.js is not loaded — leaderboard disabled.');
+  }
+
   function boot() {
     state.today = todayKey();
     state.dateKey = state.today;
@@ -2512,6 +2524,7 @@
     wire();
     setMode('levels');
     if (authEnabled() && getSavedPlayer()) syncProgress(false);
+    if (debugMode()) runDebug();
     updateCountdown();
     setInterval(tickDay, 60000);
     setInterval(function () {
