@@ -68,6 +68,9 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - [ ] 5.15 Commit and push
 
 ## Handoff notes (newest first — each AI tool adds 2–3 lines here at the end of a session)
+- 2026-12-16 (branch `graphics`, from `levels`; NOT merged): premium visual pass in `index.html` + `style.css` + drawing/UI parts of `app.js` only. New arrow design for every length (rounded shaft + head, vertical light→dark gradient, highlight edge, vector glow, ice gradient + snowflake + visible cracks), raised bevel tiles with a lit shape outline and shape name under the board, ease-in flight + fading trail + sparkles, blocked bump/red pulse, 60 ms arrow pop-in, 60-piece confetti + board glow + popping SVG result stars + softly pulsing Next button, crisp inline-SVG icons, focus outlines, press animation and reduced-motion support. WebAudio synth sounds (tap/slide, blocked, crack, win) with a header sound toggle saved in the new key `quiver:v2:sound` (default ON, AudioContext created lazily after first tap).
+- Verified: `node check-generator.js` passes; jsdom `test.js` + `test2.js` ALL PASS; headless Edge at 360×640 and 1920×1080 (board 640 px) shows no horizontal scroll and zero console errors, 40-arrow level 211 renders/taps smoothly; real-mouse `edge3.js` playthrough passes (Levels 1, 2, 3, 10, 11, 40 + Daily hint) and reduced-motion emulation shows no particles/confetti/flyers/crack-pop.
+- Next: hand-test the new graphics/sounds on a real phone, then merge `graphics` (and `levels`) after approval. No game rules, `generator.js` or existing storage keys changed.
 - 2026-12-16 (branch `levels`, NOT merged into main): endless Levels mode is now the default, with Daily as an optional tab. `generator.js` adds `generateLevel(n)` + `LEVEL_TIERS` (deterministic per level, 9 shapes incl. new any-size masks, exact arrows/ice per tier, depth floor); `check-generator.js` now also checks levels 1–300. UI: `[ LEVELS ] [ DAILY ]` tabs, 🗺 level map, result sheet with focused “Next level →” + Replay + Share, 5-stat stats modal, Daily-only 📅 archive.
 - Storage: Levels → `quiver:v2:levels` (`{ highest, stars }`) + `quiver:v2:level-progress`; Daily reuses the old `quiver:v1:` keys with the Medium board, so old saves/streaks/streak logic still work. Hints: unlimited on Levels 1–10, then 3 per level; Daily = 3.
 - Verified: `node check-generator.js` passes (Daily 400 days × 3 + Levels 1–300); jsdom play-throughs pass (levels, daily, archive, reload mid-level, old saves); headless Edge real-click playthrough solves LEVELS 1, 2, 3, 10, 11 (1 ice) and 40 (2 ice) + Daily hint, 360×640 and 1280×860, no overflow, zero console errors.
@@ -83,7 +86,7 @@ Plan to submit on Devpost by Wed 16 Dec (evening IST). The hard cutoff is Thu 17
 - Next: push to GitHub + Cloudflare (nothing is committed — there is no git repo here), hand-test on a real 360px phone, then 3.7–3.8 and Phase 4.
 
 ## Known issues
-- `app.js` is ~1560 lines (the "about 500" rule) and `generator.js` ~890: everything is in one state object and one render pass, but splitting them would need a decision on a new file name.
+- `app.js` is ~1670 lines and `style.css` ~815 lines (the "about 500" rule) and `generator.js` ~890: everything is in one state object and one render pass, but splitting them would need a decision on a new file name.
 - The 360 px layout is verified in headless Edge (no horizontal scroll, tap targets ≥44 px); it has not been checked on a real phone yet.
 - SPEC.md still describes the old 3-board Daily (Easy/Medium/Hard); the `levels` branch replaces it in the UI with Levels + one Daily (old Easy/Hard results are kept in storage but hidden).
 - Stage-1 Core Temp storage keys (`coretemp:v1:*`) and `views.js` are unused leftovers.
