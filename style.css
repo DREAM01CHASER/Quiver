@@ -714,12 +714,27 @@ input:focus-visible {
 .gate-check { margin-top: 12px; }
 .gate-card .form-error { margin-top: 10px; }
 .gate-details {
-  margin: 6px 0 0;
+  margin: 4px 0 0;
   color: var(--muted);
   font-size: 0.68rem;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
+.gate-details-toggle {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  margin: 2px 0 0;
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: #a9b6de;
+  font: inherit;
+  font-size: 0.72rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.gate-details-toggle[aria-expanded="true"] { color: #e6ecff; }
 .gate-actions { display: flex; flex-direction: column; gap: var(--gap); margin-top: 14px; }
 .gate-actions .btn { width: 100%; }
 .gate-skip {

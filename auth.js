@@ -11,7 +11,8 @@
  * missing/malformed value (never the key). Real SDK/auth/RPC failures are
  * console.error'ed with the server message + code so they can be read in the
  * browser console, while the UI shows one friendly message plus a short
- * "Details: <stage> — <message>" line. The API key is never printed.
+ * "Details: <stage> — <message>" line hidden behind a small Details toggle.
+ * The API key is never printed.
  */
 (function (root) {
   'use strict';
@@ -27,7 +28,9 @@
   var FRIENDLY = 'Could not reach the leaderboard. Try again.';
   var SDK_TIMEOUT = 12000;
   var CALL_TIMEOUT = 12000;
+  var USER_CHECK_TIMEOUT = 6000;   // getUser() asks the server; never hang on it
   var LB_LIMIT = 100;
+  var PLAYER_KEY = 'quiver:v2:player';
 
   // Short blocklist: English plus common Hindi-in-English abuse terms.
   // Checked against the lowercased nickname with spaces and underscores removed.
@@ -58,6 +61,8 @@
   var sdkPromise = null;
   var configState = null;
   var sdkDetail = '';
+  var healing = false;             // one session reset at a time
+  var healPromise = null;
 
   // "Configured" = an https:// URL ending in .supabase.co AND a non-empty key.
   // Warns once, naming exactly which value is missing or malformed (never the key).
@@ -216,6 +221,156 @@
     return out;
   }
 
+  // True when a getUser() failure is only the network/timeout: keep the session.
+  function rawError(err) {
+    if (!err) return {};
+    if (err.__error && typeof err.__error === 'object') return err.__error;
+    return err;
+  }
+
+  function errorText(err) {
+    var raw = rawError(err);
+    return String((raw && (raw.message || raw.details || raw.hint || raw.error_description)) || raw || '');
+  }
+
+  function isNetworkFailure(err) {
+    if (!err) return false;
+    if (err.__timeout || (err.__error && err.__error.__timeout)) return true;
+    var raw = rawError(err);
+    var name = String((raw && raw.name) || '');
+    var msg = errorText(raw);
+    if (/Fetch|Network|Timeout|Retryable/i.test(name)) return true;
+    if (/failed to fetch|fetch failed|network|load failed|timed? ?out|timeout|offline|econn|enotfound|eai_again|socket/i.test(msg)) return true;
+    var status = Number((raw && (raw.status || raw.statusCode)) || 0);
+    if (status >= 500 || status === 429) return true;
+    return false;
+  }
+
+  function isPlayerLinkError(err) {
+    if (!err || err.__timeout) return false;
+    var raw = rawError(err);
+    if (!raw || raw.__timeout) return false;
+    var code = String(raw.code || '');
+    var msg = errorText(raw) + ' ' + String(raw.details || '') + ' ' + String(raw.hint || '');
+    return code === '23503' || /players_id_fkey/i.test(msg);
+  }
+
+  // Errors that mean the stored auth identity no longer owns a player row.
+  function isStaleRpcError(err) {
+    if (!err || err.__timeout) return false;
+    var raw = rawError(err);
+    if (!raw || raw.__timeout) return false;
+    if (isPlayerLinkError(err)) return true;
+    var code = String(raw.code || '');
+    var status = Number(raw.status || raw.statusCode || 0);
+    var msg = errorText(raw) + ' ' + String(raw.details || '') + ' ' + String(raw.hint || '');
+    if (status === 401 || code === '401' || code === 'PGRST301' || code === 'PGRST302') return true;
+    if (/\bjwt\b|invalid token|token (is )?(expired|invalid)|user.*not.*exist/i.test(msg)) return true;
+    if (/missing player|no player|player not found|player.*does not exist|no player row|no row|not signed in/i.test(msg)) return true;
+    return false;
+  }
+
+  function clearSavedPlayerLocal() {
+    try {
+      if (root.localStorage) root.localStorage.removeItem(PLAYER_KEY);
+    } catch (e) { /* storage blocked: ignore */ }
+  }
+
+  // Local-only sign-out that never throws synchronously and never rejects.
+  function localSignOut(sb) {
+    try {
+      return timed(sb.auth.signOut({ scope: 'local' }));
+    } catch (e) {
+      return Promise.resolve({ __error: e });
+    }
+  }
+
+  // Forgets the stale identity locally, clears the saved player key and starts a
+  // fresh anonymous session. Does not loop; the caller retries or reopens the gate.
+  function resetSessionForHeal(sb) {
+    function next() {
+      clearSavedPlayerLocal();
+      var signIn;
+      try { signIn = sb.auth.signInAnonymously(); } catch (e) { return Promise.resolve({ ok: false, err: e }); }
+      return timed(signIn).then(function (res) {
+        var err = timedError(res);
+        if (err) return { ok: false, err: err };
+        var s = res.data && res.data.session;
+        if (!s || !s.user) return { ok: false, err: { message: 'No session returned' } };
+        return { ok: true, user: s.user };
+      });
+    }
+    return localSignOut(sb).then(next, next).catch(function (e) {
+      return { ok: false, err: e };
+    });
+  }
+
+  // Single in-memory flag: two failing calls cannot reset the same time;
+  // a second caller joins the reset already in progress.
+  function healStaleSession(sb) {
+    if (healing) return healPromise || Promise.resolve({ ok: false, busy: true });
+    healing = true;
+    var work;
+    try { work = resetSessionForHeal(sb); } catch (e) { work = Promise.resolve({ ok: false, err: e }); }
+    healPromise = work.then(function (r) {
+      healing = false;
+      healPromise = null;
+      return r;
+    }, function (e) {
+      healing = false;
+      healPromise = null;
+      return { ok: false, err: e };
+    });
+    return healPromise;
+  }
+
+  // Heals once, then returns a marked failure so app.js can reopen the join gate.
+  function staleResult(sb, stage, err, extra) {
+    var detail = errorDetail(rawError(err) || { message: 'Unknown error' });
+    return healStaleSession(sb).then(function (h) {
+      var out = {
+        ok: false, code: 'stale', stale: true, message: FRIENDLY, technical: true,
+        stage: stage, detail: detail
+      };
+      if (h && h.ok) out.healed = true;
+      if (extra) for (var k in extra) out[k] = extra[k];
+      return out;
+    });
+  }
+
+  // Auth init: runs once after createClient(). Validates a stored session with
+  // getUser() (server round-trip, 6s timeout), signs out locally when the user
+  // is gone, and signs in anonymously when there is no session. A network-only
+  // failure keeps the existing session.
+  function initAuth(sb) {
+    return timed(sb.auth.getSession()).then(function (res) {
+      var err = timedError(res);
+      if (err) failed('auth.getSession', err);
+      var session = err ? null : (res.data && res.data.session);
+      if (!session) return null;
+      return timed(sb.auth.getUser(), USER_CHECK_TIMEOUT).then(function (uRes) {
+        var uErr = timedError(uRes);
+        if (uErr) {
+          if (isNetworkFailure(uErr)) return session;
+          return localSignOut(sb).then(function () { return null; }, function () { return null; });
+        }
+        var data = uRes && uRes.data;
+        if (data && data.user) return session;
+        return localSignOut(sb).then(function () { return null; }, function () { return null; });
+      });
+    }).then(function (session) {
+      if (session) return { ok: true, user: session.user };
+      return timed(sb.auth.signInAnonymously()).then(function (res) {
+        var err = timedError(res);
+        if (err) return { ok: false, err: err };
+        var s = res.data && res.data.session;
+        return s && s.user ? { ok: true, user: s.user } : { ok: false };
+      });
+    }).catch(function (e) {
+      return { ok: false, err: e };
+    });
+  }
+
   /* ------------------------------ SDK loader ---------------------------- */
 
   // Injects the pinned supabase-js UMD script once, with timeout + retry on failure.
@@ -267,7 +422,9 @@
         client = root.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
           auth: { persistSession: true, autoRefreshToken: true }
         });
-        return client;
+        return Promise.resolve().then(function () {
+          return initAuth(client);
+        }).then(function () { return client; }, function () { return client; });
       } catch (e) {
         clientPromise = null;
         sdkDetail = errorDetail(e);
@@ -413,26 +570,44 @@
         if (!a || !a.ok) {
           return (a && a.ok === false) ? a : failed('auth', { message: 'Sign-in failed' }, { code: 'auth' });
         }
-        var user = a.user;
-        return timed(sb.from('players').insert({ id: user.id, nickname: v.name })).then(function (res) {
-          var err = timedError(res);
-          if (err) {
-            var rawErr = err.__error ? err.__error : err;
-            if (!err.__timeout && rawErr && rawErr.code === '23505') {
-              if (/pkey|players_id/i.test(String(rawErr.message || '') + ' ' + String(rawErr.details || ''))) {
-                // This anonymous session already owns a row (rare half-finished join).
-                logFailure('players insert', rawErr);
-                return {
-                  ok: false, code: 'error', message: FRIENDLY, technical: true,
-                  stage: 'players insert', detail: errorDetail(rawErr)
-                };
-              }
-              // Taken nickname is an expected user outcome, not a console error.
-              return { ok: false, code: 'taken', message: 'That name is taken, try another' };
+
+        function tryInsert(user) {
+          return timed(sb.from('players').insert({ id: user.id, nickname: v.name })).then(function (res) {
+            return { user: user, err: timedError(res) };
+          });
+        }
+
+        function insertFailure(outcome, isRetry) {
+          var err = outcome.err;
+          var rawErr = rawError(err);
+          if (!isRetry && !err.__timeout && rawErr && rawErr.code === '23505') {
+            if (/pkey|players_id/i.test(String(rawErr.message || '') + ' ' + String(rawErr.details || ''))) {
+              // This anonymous session already owns a row (rare half-finished join).
+              logFailure('players insert', rawErr);
+              return {
+                ok: false, code: 'error', message: FRIENDLY, technical: true,
+                stage: 'players insert', detail: errorDetail(rawErr)
+              };
             }
-            return failed('players insert', err);
+            // Taken nickname is an expected user outcome, not a console error.
+            return { ok: false, code: 'taken', message: 'That name is taken, try another' };
           }
-          return { ok: true, nickname: v.name, user: user };
+          return failed(isRetry ? 'players insert (retry)' : 'players insert', err);
+        }
+
+        return tryInsert(a.user).then(function (first) {
+          if (!first.err) return { ok: true, nickname: v.name, user: first.user };
+          if (!isPlayerLinkError(first.err)) return insertFailure(first, false);
+          // Stale auth user (deleted): heal once, then retry the insert once.
+          return healStaleSession(sb).then(function (h) {
+            if (!h || !h.ok || !h.user) {
+              return failed('players insert (heal)', (h && h.err) || first.err);
+            }
+            return tryInsert(h.user).then(function (second) {
+              if (!second.err) return { ok: true, nickname: v.name, user: h.user };
+              return failed('players insert (retry)', second.err);
+            });
+          });
         });
       });
     }).catch(function (e) {
@@ -452,17 +627,14 @@
         p_stars: Math.max(0, stars | 0)
       })).then(function (res) {
         var err = timedError(res);
-        if (err) return failed('submit_progress (RPC)', err);
+        if (err) {
+          if (isStaleRpcError(err)) return staleResult(sb, 'submit_progress (RPC)', err, { row: null });
+          return failed('submit_progress (RPC)', err);
+        }
         var row = progressRow(res.data);
         if (row) return { ok: true, row: row };
         return fetchMyRank().then(function (rank) {
           if (!rank || !rank.ok) return rank || failed('get_my_rank (RPC)', { message: 'No response' });
-          if (!rank.row) {
-            return {
-              ok: false, code: 'error', message: FRIENDLY, technical: true,
-              stage: 'get_my_rank (RPC)', detail: 'No player row returned', row: null
-            };
-          }
           return { ok: true, row: rank.row };
         });
       });
@@ -521,11 +693,17 @@
       if (!sb) return sdkResult({ row: null });
       return timed(sb.rpc('get_my_rank')).then(function (res) {
         var err = timedError(res);
-        if (err) return failed('get_my_rank (RPC)', err, { row: null });
+        if (err) {
+          if (isStaleRpcError(err)) return staleResult(sb, 'get_my_rank (RPC)', err, { row: null });
+          return failed('get_my_rank (RPC)', err, { row: null });
+        }
         var d = res.data;
         var raw = Array.isArray(d) ? d[0] : (d && typeof d === 'object' ? d : null);
         var row = normalizeRow(raw);
-        return { ok: true, row: row || null };
+        // No row for the signed-in user means the player row is gone (deleted
+        // or never created): heal the stale session so the join popup returns.
+        if (!row) return staleResult(sb, 'get_my_rank (RPC)', { message: 'No player row returned' }, { row: null });
+        return { ok: true, row: row };
       });
     }).catch(function (e) {
       return failed('get_my_rank (RPC)', e, { row: null });

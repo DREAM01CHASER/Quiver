@@ -1791,6 +1791,11 @@
       } else {
         rankInfo.failed = true;
         if (res && res.code === 'sdk') notifyLeaderboardDown();
+        if (res && res.code === 'stale') {
+          renderRankChip();
+          showJoinGateAgain();
+          return res;
+        }
       }
       renderRankChip();
       return res || { ok: false, row: null };
@@ -1877,9 +1882,17 @@
     if (syncState.timer) { clearTimeout(syncState.timer); syncState.timer = null; }
     var epoch = playerEpoch;
 
-    function done(ok, row) {
+    function done(ok, row, stale) {
       if (epoch !== playerEpoch) return false;
       syncState.inFlight = false;
+      if (stale) {
+        // auth.js already healed the stale session; reopen the join gate instead
+        // of scheduling retries forever.
+        syncState.pending = false;
+        syncState.lastFailAt = 0;
+        showJoinGateAgain();
+        return false;
+      }
       if (ok) {
         var accepted = rememberServerProgress(row) || { level: sendLevel, stars: sendStars };
         syncState.lastFailAt = 0;
@@ -1914,7 +1927,7 @@
       }
       authUser = res.user;
       return Promise.resolve(auth.submitProgress(sendLevel, sendStars)).then(function (r) {
-        return done(!!(r && r.ok), r && r.row);
+        return done(!!(r && r.ok), r && r.row, !!(r && r.code === 'stale'));
       });
     }).catch(function () { return done(false); });
     syncState.promise = promise;
@@ -1975,6 +1988,7 @@
       overlay: $('name-gate'), input: $('gate-nickname'), terms: $('gate-terms'),
       joinBtn: $('gate-join'), retryBtn: $('gate-retry'), skipBtn: $('gate-skip'),
       hint: $('gate-hint'), error: $('gate-error'), details: $('gate-details'),
+      detailsToggle: $('gate-details-toggle'),
       deleted: $('gate-deleted'), suggest: $('gate-suggest')
     };
   }
@@ -2055,8 +2069,17 @@
       else { g.error.textContent = ''; g.error.hidden = true; }
     }
     if (g.details) {
-      if (details) { g.details.textContent = details; g.details.hidden = false; }
-      else { g.details.textContent = ''; g.details.hidden = true; }
+      if (details) {
+        g.details.textContent = details;
+        g.details.hidden = true;               // technical text behind the toggle
+      } else {
+        g.details.textContent = '';
+        g.details.hidden = true;
+      }
+    }
+    if (g.detailsToggle) {
+      g.detailsToggle.hidden = !details;
+      g.detailsToggle.setAttribute('aria-expanded', 'false');
     }
   }
 
@@ -2224,6 +2247,11 @@
     if (g.terms) g.terms.addEventListener('change', function () { updateGateState(); });
     if (g.joinBtn) g.joinBtn.addEventListener('click', submitGate);
     if (g.retryBtn) g.retryBtn.addEventListener('click', submitGate);
+    if (g.detailsToggle) g.detailsToggle.addEventListener('click', function () {
+      var open = g.details && !g.details.hidden;
+      if (g.details) g.details.hidden = open;
+      g.detailsToggle.setAttribute('aria-expanded', open ? 'false' : 'true');
+    });
     if (g.skipBtn) g.skipBtn.addEventListener('click', skipGate);
     if (g.suggest) g.suggest.addEventListener('click', function () {
       if (gate.busy) return;
@@ -2304,6 +2332,31 @@
     stopRanksTimer();
     updateNavActive();
     openGate({ skipUnlocked: gateSkippedThisVisit() });
+  }
+
+  // auth.js healed a stale session (signed out locally, cleared quiver:v2:player
+  // and started a fresh anonymous user): close any sheet and show the join gate.
+  function showJoinGateAgain() {
+    if (!authEnabled()) return;
+    authUser = null;
+    gate.hasRow = false;
+    authChecked = true;
+    gate.deleted = false;
+    gate.failures = 0;
+    rankInfo.row = null;
+    rankInfo.failed = false;
+    rankInfo.seq += 1;
+    resetSync();
+    invalidateLeaderboard();
+    stopRanksTimer();
+    ['leaderboard-modal', 'stats-modal', 'levels-modal', 'delete-modal', 'archive-modal', 'help-modal', 'result-modal', 'confirm-modal'].forEach(function (id) {
+      var ov = $(id);
+      if (ov) { ov.classList.remove('is-open'); ov.hidden = true; }
+    });
+    updateNavActive();
+    renderProfileSection();
+    renderRankChip();
+    if (!gate.open) openGate({ skipUnlocked: gateSkippedThisVisit() });
   }
 
   /* ----------------------------- ranks sheet --------------------------- */
@@ -2560,6 +2613,10 @@
     Promise.resolve(lbPromise).then(function (out) {
       if (seq !== leaderboard.seq) return;
       if (overlay.hidden) return;
+      if (out && out.rankRes && out.rankRes.code === 'stale') {
+        showJoinGateAgain();
+        return;
+      }
       if (!out || !out.ok) {
         if (out && out.lbRes && out.lbRes.code === 'sdk') notifyLeaderboardDown();
         renderLeaderboardError();
