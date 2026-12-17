@@ -18,7 +18,15 @@
   var DIRS = { U: [-1, 0], D: [1, 0], L: [0, -1], R: [0, 1] };
   var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var gen = window.QuiverGen || null;
-  var auth = window.QuiverAuth || null;   // leaderboard API (auth.js)
+  // auth.js hands its API over once through a hidden, non-enumerable slot; we
+  // capture it here and remove it, so the game never publishes a callable
+  // leaderboard API on window. This is the only reference app.js keeps.
+  var auth = (function () {
+    var api = window.__quiverAuth || null;
+    try { delete window.__quiverAuth; } catch (e) { /* ignore */ }
+    if (window.__quiverAuth) { try { window.__quiverAuth = null; } catch (e2) { /* ignore */ } }
+    return api;
+  })();
 
   /* ------------------------------ elements ----------------------------- */
 
@@ -121,22 +129,96 @@
   /* ------------------------- levels progress --------------------------- */
 
   // quiver:v2:levels = { highest: 0, stars: { "1": 3, "2": 2, ... } }
-  // `highest` is the highest level completed (0 = none). Only the next
-  // level beyond it (highest + 1) is unlocked.
-  function getLevelProgress() {
-    var p = v2Get('levels', null);
-    if (!p || typeof p !== 'object') p = {};
-    var stars = (p.stars && typeof p.stars === 'object') ? p.stars : {};
-    var clean = {};
-    Object.keys(stars).forEach(function (k) {
-      var n = parseInt(k, 10);
-      var s = stars[k] | 0;
-      if (n >= 1 && s >= 1) clean[String(n)] = Math.min(3, s);
-    });
-    return { highest: Math.max(0, p.highest | 0), stars: clean };
+  // `highest` is the highest level completed (0 = none). Only the next level
+  // beyond it (highest + 1) is unlocked.
+  //
+  // Browser storage is user-editable, so everything read from it is treated as
+  // untrusted: the value is rebuilt from scratch on every read, and anything
+  // impossible resets the whole record to zero.
+
+  /* progress-validation:start
+   * Pure on purpose: check-progress.js runs exactly this block in Node.
+   * No DOM access: `storage` is passed in, or defaults to window.localStorage. */
+  var MAX_LEVEL = 500;
+  var LEVELS_KEY = 'quiver:v2:levels';   // must stay PREFIX2 + 'levels' in app.js
+
+  function emptyProgress() { return { highest: 0, stars: {} }; }
+
+  function isWholeNumber(n) {
+    return typeof n === 'number' && isFinite(n) && Math.floor(n) === n;
   }
 
-  function saveLevelProgress(p) { v2Set('levels', { highest: p.highest, stars: p.stars }); }
+  // Only canonical positive integer keys like "1" (never "01", "1.0", " 1").
+  function isLevelKey(key) {
+    return typeof key === 'string' && /^[1-9][0-9]*$/.test(key);
+  }
+
+  // Turns any value into { highest, stars } that obeys every rule:
+  //   highest is an integer 0..MAX_LEVEL
+  //   stars only has keys 1..highest with integer values 1..3
+  //   highest equals the largest star key (0 when there are none)
+  function cleanLevelProgress(raw) {
+    var out = emptyProgress();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    var rawStars = raw.stars;
+    if (!rawStars || typeof rawStars !== 'object' || Array.isArray(rawStars)) return out;
+    if (!isWholeNumber(raw.highest) || raw.highest < 0 || raw.highest > MAX_LEVEL) return out;
+
+    var keys = Object.keys(rawStars);
+    if (keys.length > MAX_LEVEL) return out;
+
+    var highest = raw.highest;
+    var stars = {};
+    var maxKey = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!isLevelKey(key)) continue;
+      var level = Number(key);
+      var value = rawStars[key];
+      if (level > highest) continue;
+      if (!isWholeNumber(value) || value < 1 || value > 3) continue;
+      stars[key] = value;
+      if (level > maxKey) maxKey = level;
+    }
+    // A star entry only exists for a level that was finished, so the highest
+    // finished level is the largest starred level — never more than that.
+    out.highest = maxKey;
+    out.stars = stars;
+    return out;
+  }
+
+  // Storage-backed read. `storage` is anything with getItem/setItem
+  // (window.localStorage in the game, a fake in check-progress.js).
+  function readLevelProgress(storage) {
+    var raw = null;
+    var text = null;
+    if (storage && typeof storage.getItem === 'function') {
+      try { text = storage.getItem(LEVELS_KEY); } catch (e) { text = null; }
+      try { raw = text === null ? null : JSON.parse(text); } catch (e2) { raw = null; }
+    }
+    var clean = cleanLevelProgress(raw);
+    if (storage && typeof storage.setItem === 'function') {
+      try {
+        var out = JSON.stringify(clean);
+        if (text !== out) storage.setItem(LEVELS_KEY, out);
+      } catch (e3) { /* private mode: keep playing with the clean value */ }
+    }
+    return clean;
+  }
+
+  function getLevelProgress(storage) {
+    if (arguments.length === 0) {
+      try { storage = window.localStorage; } catch (e) { storage = null; }
+    }
+    return readLevelProgress(storage);
+  }
+  /* progress-validation:end */
+
+  function saveLevelProgress(p) {
+    var clean = cleanLevelProgress(p);
+    v2Set('levels', clean);
+    return clean;
+  }
 
   function levelStars(n) {
     var p = getLevelProgress();
@@ -144,7 +226,8 @@
   }
 
   function maxUnlocked() {
-    return getLevelProgress().highest + 1;
+    var p = getLevelProgress();
+    return Math.min(MAX_LEVEL, p.highest + 1);
   }
 
   /* ------------------------------ dates ------------------------------- */
@@ -226,7 +309,15 @@
   var deleteBusy = false;
   var playerEpoch = 0;
   var downToastAt = 0;
-  var syncState = { inFlight: false, pending: false, timer: null, lastFailAt: 0, lastSent: null, promise: null };
+  var syncState = { inFlight: false, pending: false, timer: null, lastFailAt: 0, promise: null };
+  var winSync = Promise.resolve(false);   // the upload started by the last level win
+  // What the server last confirmed for this player. Read from the RPC rows only;
+  // a single sync may claim at most one new level and three new stars.
+  var serverProgress = { level: 0, stars: 0, known: false };
+  var MAX_LEVEL_GAIN = 1;
+  var MAX_STAR_GAIN = 3;
+  var TOLERANCE_LEVELS = 1;
+  var TOLERANCE_STARS = 3;
   var gateCheckTimer = null;
 
   /* -------------------------- colour helpers --------------------------- */
@@ -417,6 +508,8 @@
     if (stars > before) prog.stars[key] = stars;
     if (state.levelNum > prog.highest) prog.highest = state.levelNum;
     saveLevelProgress(prog);
+    // The one and only win-path upload.
+    winSync = syncProgress();
     return stars;
   }
 
@@ -1518,12 +1611,64 @@
     return !!(authEnabled() && !gateSkippedThisVisit() && getSavedPlayer() && authUser && gate.hasRow !== false);
   }
 
-  // Local level progress in the shape the leaderboard RPC expects.
+  // Local level progress in the shape the leaderboard RPC expects. Both numbers
+  // come from the cleaned object only, so total stars can never exceed 3 × level.
   function localTotals() {
     var prog = getLevelProgress();
+    var level = prog.highest;
     var stars = 0;
-    Object.keys(prog.stars).forEach(function (k) { stars += prog.stars[k]; });
-    return { level: prog.highest, stars: stars };
+    Object.keys(prog.stars).forEach(function (k) {
+      var n = Number(k);
+      if (isWholeNumber(n) && n >= 1 && n <= level) stars += prog.stars[k];
+    });
+    if (stars > level * 3) stars = level * 3;   // belt and braces
+    if (stars < 0) stars = 0;
+    return { level: level, stars: stars };
+  }
+
+  function countUpTo(value, max) {
+    var n = Number(value);
+    if (!isFinite(n) || n < 0) return 0;
+    n = Math.floor(n);
+    return n > max ? max : n;
+  }
+
+  // Remembers the values the server reports (submit_progress / get_my_rank rows).
+  function rememberServerProgress(row) {
+    if (!row || typeof row !== 'object') return null;
+    var level = countUpTo(row.highest_level, MAX_LEVEL);
+    var stars = countUpTo(row.total_stars, MAX_LEVEL * 3);
+    if (stars > level * 3) stars = level * 3;
+    serverProgress = { level: level, stars: stars, known: true };
+    return serverProgress;
+  }
+
+  // Builds a clean local record that matches the totals the server accepted:
+  // every completed level 1..level gets 1–3 stars adding up to `stars`.
+  function progressFromTotals(level, stars) {
+    var top = Math.max(0, Math.min(MAX_LEVEL, Math.floor(Number(level) || 0)));
+    var total = Math.max(0, Math.min(top * 3, Math.floor(Number(stars) || 0)));
+    var out = {};
+    var topWithStars = Math.min(top, total);   // each finished level has >= 1 star
+    var left = total;
+    for (var n = 1; n <= topWithStars; n++) { out[String(n)] = 1; left -= 1; }
+    for (var m = 1; m <= topWithStars && left > 0; m++) {
+      var add = Math.min(2, left);
+      out[String(m)] += add;
+      left -= add;
+    }
+    return { highest: topWithStars, stars: out };
+  }
+
+  // The server is the judge. If it accepted far less than what is stored
+  // locally, rebuild the local record from the server's numbers. A small gap is
+  // left alone (it is usually just a stale response), and the player is never
+  // shown an error for this.
+  function adoptServerProgress(serverLevel, serverStars) {
+    var local = localTotals();
+    if (local.level - serverLevel <= TOLERANCE_LEVELS && local.stars - serverStars <= TOLERANCE_STARS) return false;
+    saveLevelProgress(progressFromTotals(serverLevel, serverStars));
+    return true;
   }
 
   function notifyLeaderboardDown() {
@@ -1641,6 +1786,8 @@
       if (res && res.ok && res.row) {
         rankInfo.row = res.row;
         rankInfo.failed = false;
+        // A server-confirmed row also refreshes what a sync is allowed to claim.
+        if (Number(res.row.highest_level) > 0 || Number(res.row.total_stars) > 0) rememberServerProgress(res.row);
       } else {
         rankInfo.failed = true;
         if (res && res.code === 'sdk') notifyLeaderboardDown();
@@ -1664,7 +1811,7 @@
     syncState.pending = false;
     syncState.promise = null;
     syncState.lastFailAt = 0;
-    syncState.lastSent = null;
+    serverProgress = { level: 0, stars: 0, known: false };
     playerEpoch += 1;
   }
 
@@ -1672,7 +1819,7 @@
     if (syncState.timer) return;    // already retrying within the minute
     syncState.timer = setTimeout(function () {
       syncState.timer = null;
-      syncProgress(false);
+      sendProgress();               // retry the same (capped) upload, not a new trigger
     }, Math.max(1000, delay || 60000));
   }
 
@@ -1699,43 +1846,51 @@
     });
   }
 
-  // Background sync. Returns a promise resolving true when progress was sent.
-  // Never throws; failed syncs retry at most once a minute.
-  function syncProgress(forceNow) {
+  // Upload entry point. Called only from the win path (recordLevelWin) and once
+  // after the leaderboard profile is created. Never throws; failures retry at
+  // most once a minute through sendProgress().
+  function syncProgress() {
     if (!isActivePlayer()) return Promise.resolve(false);
-    var now = Date.now();
-    if (!forceNow && syncState.lastFailAt && now - syncState.lastFailAt < 60000) {
-      scheduleSyncRetry(60000 - (now - syncState.lastFailAt));
-      return Promise.resolve(false);
-    }
+    return sendProgress();
+  }
+
+  // Sends one capped payload. Returns a promise resolving true when the server
+  // accepted an upload. What we may claim is limited to the last server-confirmed
+  // level + 1 and stars + 3, so a tampered local record can never jump ahead.
+  function sendProgress() {
+    if (!isActivePlayer()) return Promise.resolve(false);
     if (syncState.inFlight) {
       syncState.pending = true;
       return syncState.promise || Promise.resolve(false);
     }
     var totals = localTotals();
-    var prevLevel = syncState.lastSent ? syncState.lastSent.level : 0;
-    var prevStars = syncState.lastSent ? syncState.lastSent.stars : 0;
-    if (syncState.lastSent && totals.level <= prevLevel && totals.stars <= prevStars) return Promise.resolve(false);
-    // Progress only goes up: never send lower than what this session already sent.
-    var sendLevel = Math.max(totals.level, prevLevel);
-    var sendStars = Math.max(totals.stars, prevStars);
+    var capLevel = serverProgress.level + MAX_LEVEL_GAIN;
+    var capStars = serverProgress.stars + MAX_STAR_GAIN;
+    var sendLevel = Math.min(totals.level, capLevel, MAX_LEVEL);
+    var sendStars = Math.min(totals.stars, capStars, sendLevel * 3);
+    if (sendLevel < 1 || sendStars < 1) return Promise.resolve(false);
+    if (serverProgress.known && sendLevel <= serverProgress.level && sendStars <= serverProgress.stars) {
+      return Promise.resolve(false);
+    }
     syncState.inFlight = true;
     syncState.pending = false;
     if (syncState.timer) { clearTimeout(syncState.timer); syncState.timer = null; }
     var epoch = playerEpoch;
 
-    function done(ok) {
+    function done(ok, row) {
       if (epoch !== playerEpoch) return false;
       syncState.inFlight = false;
       if (ok) {
-        syncState.lastSent = { level: sendLevel, stars: sendStars };
+        var accepted = rememberServerProgress(row) || { level: sendLevel, stars: sendStars };
         syncState.lastFailAt = 0;
+        // If the server accepted much less than we have locally, the server wins.
+        adoptServerProgress(accepted.level, accepted.stars);
         invalidateLeaderboard();
         if (!$('leaderboard-modal').hidden) loadLeaderboard(true, false);
         if (!$('stats-modal').hidden) refreshProfile();
         if (syncState.pending) {
           syncState.pending = false;
-          syncProgress(false);
+          sendProgress();
         }
       } else {
         syncState.lastFailAt = Date.now();
@@ -1759,7 +1914,7 @@
       }
       authUser = res.user;
       return Promise.resolve(auth.submitProgress(sendLevel, sendStars)).then(function (r) {
-        return done(!!(r && r.ok));
+        return done(!!(r && r.ok), r && r.row);
       });
     }).catch(function () { return done(false); });
     syncState.promise = promise;
@@ -1778,7 +1933,7 @@
     renderResultRank();
     if (!isActivePlayer()) { ctx.ready = true; return; }
     var p;
-    try { p = syncProgress(false); } catch (e) { p = Promise.resolve(false); }
+    try { p = winSync; } catch (e) { p = Promise.resolve(false); }
     Promise.resolve(p).then(function () {
       if (resultRankCtx !== ctx) return;
       return refreshRankChip().then(function (res) {
@@ -2028,7 +2183,7 @@
     renderProfileSection();
     maybeStartFirstTutorial();
     // Send local progress with submit_progress, then refresh the rank chip.
-    Promise.resolve(syncProgress(true)).then(function () {
+    Promise.resolve(syncProgress()).then(function () {
       if (!isActivePlayer()) return;
       return refreshRankChip();
     }).catch(function () {});
@@ -2116,7 +2271,7 @@
         setBackgroundInert(false);
         renderRankChip();          // 🏆 … while the rank loads
         refreshRankChip();
-        syncProgress(false);
+        // No upload here: progress is only sent after a real win.
         maybeStartFirstTutorial();
       } else {
         openGate({});
@@ -2426,6 +2581,7 @@
       if (myRank && isActivePlayer()) {
         rankInfo.row = myRank;
         rankInfo.failed = false;
+        if (Number(myRank.highest_level) > 0 || Number(myRank.total_stars) > 0) rememberServerProgress(myRank);
         renderRankChip();
       }
     }).catch(function () {
@@ -2546,7 +2702,7 @@
   function openLevels() {
     if (gate.open) return;
     var prog = getLevelProgress();
-    var top = prog.highest + 1;
+    var top = Math.min(MAX_LEVEL, prog.highest + 1);
     var grid = $('level-grid');
     clear(grid);
     for (var n = 1; n <= top; n++) {
@@ -3023,20 +3179,6 @@
 
   /* --------------------------------- boot ------------------------------ */
 
-  function debugMode() {
-    try {
-      return /[?&]debug=1(?:&|$)/.test((window.location && window.location.search) || '');
-    } catch (e) {
-      return false;
-    }
-  }
-
-  // ?debug=1: print config / SDK / session / get_leaderboard(3) to the console (never the key).
-  function runDebug() {
-    if (auth && typeof auth.debugLeaderboard === 'function') auth.debugLeaderboard();
-    else console.warn('[QUIVER debug] auth.js is not loaded — leaderboard disabled.');
-  }
-
   function boot() {
     state.today = todayKey();
     state.dateKey = state.today;
@@ -3053,7 +3195,6 @@
     setMode('levels');
     renderRankChip();
     startGateFlow();        // required name gate, or returning-player check
-    if (debugMode()) runDebug();
     updateCountdown();
     setInterval(tickDay, 60000);
     setInterval(function () {
