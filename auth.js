@@ -3,8 +3,9 @@
  * every function resolves to a plain result object and never throws.
  * The SDK is loaded only from the one pinned CDN script below (and only
  * when a saved player is checked, the player opens the leaderboard, or
- * taps Join & play). app.js only calls the small API exposed as
- * window.QuiverAuth.
+ * taps Join & play). auth.js hands its small API to app.js once through a
+ * hidden, non-enumerable property that app.js reads and deletes on startup,
+ * so no callable leaderboard API is published on window.
  *
  * Diagnostics: an unconfigured config.js is console.warn'ed once, naming the
  * missing/malformed value (never the key). Real SDK/auth/RPC failures are
@@ -439,7 +440,9 @@
     });
   }
 
-  // Background progress sync. The RPC only ever moves the player's row up.
+  // Background progress sync. The RPC only ever moves the player's row up and
+  // returns no body (204), so read back the row the server accepted via
+  // get_my_rank and return it as { ok, row }. Never throws.
   function submitProgress(level, stars) {
     if (!enabled()) return Promise.resolve({ ok: false, code: 'disabled', message: 'Leaderboard coming soon' });
     return getClient().then(function (sb) {
@@ -450,11 +453,35 @@
       })).then(function (res) {
         var err = timedError(res);
         if (err) return failed('submit_progress (RPC)', err);
-        return { ok: true };
+        var row = progressRow(res.data);
+        if (row) return { ok: true, row: row };
+        return fetchMyRank().then(function (rank) {
+          if (!rank || !rank.ok) return rank || failed('get_my_rank (RPC)', { message: 'No response' });
+          if (!rank.row) {
+            return {
+              ok: false, code: 'error', message: FRIENDLY, technical: true,
+              stage: 'get_my_rank (RPC)', detail: 'No player row returned', row: null
+            };
+          }
+          return { ok: true, row: rank.row };
+        });
       });
     }).catch(function (e) {
       return failed('submit_progress (RPC)', e);
     });
+  }
+
+  // Pulls { highest_level, total_stars } out of an RPC payload when present.
+  function progressRow(raw) {
+    var row = Array.isArray(raw) ? raw[0] : raw;
+    if (!row || typeof row !== 'object') return null;
+    var rawLevel = row.highest_level != null ? row.highest_level : row.level;
+    var rawStars = row.total_stars != null ? row.total_stars : row.stars;
+    if (rawLevel == null && rawStars == null) return null;
+    return {
+      highest_level: Math.max(0, Math.floor(Number(rawLevel) || 0)),
+      total_stars: Math.max(0, Math.floor(Number(rawStars) || 0))
+    };
   }
 
   function normalizeRow(raw) {
@@ -548,46 +575,8 @@
     });
   }
 
-  /* ------------------------------ debug helper -------------------------- */
-
-  // ?debug=1 helper: prints config / SDK / session status and the result of
-  // get_leaderboard(3). Only booleans, yes/no words and public data are printed —
-  // the API key is never logged.
-  function debugLeaderboard() {
-    var p = '[QUIVER debug] ';
-    var ok = enabled();
-    console.log(p + 'config ok: ' + ok);
-    if (!ok) {
-      console.log(p + 'sdk loaded: false');
-      console.log(p + 'session: no');
-      console.log(p + 'get_leaderboard(3): skipped (leaderboard not configured)');
-      return Promise.resolve();
-    }
-    return loadSdk().then(function (sdkOk) {
-      console.log(p + 'sdk loaded: ' + !!sdkOk);
-      if (!sdkOk) {
-        console.log(p + 'session: no');
-        console.log(p + 'get_leaderboard(3): skipped (SDK did not load)');
-        return;
-      }
-      return getSessionUser().then(function (s) {
-        console.log(p + 'session: ' + (s && s.ok && s.user ? 'yes' : 'no'));
-        return fetchLeaderboard(3).then(function (res) {
-          if (res && res.ok) {
-            console.log(p + 'get_leaderboard(3): ' + JSON.stringify(res.rows));
-          } else {
-            console.log(p + 'get_leaderboard(3) failed: ' + ((res && res.message) || 'unknown') +
-              ' (the real error + code were logged above under ' + TAG + ')');
-          }
-        });
-      });
-    }).catch(function (e) {
-      logFailure('debug', e);
-      console.log(p + 'debug failed: ' + errorDetail(e));
-    });
-  }
-
-  root.QuiverAuth = {
+  // Hand the API to app.js once, without publishing a global leaderboard API.
+  var api = {
     enabled: enabled,
     validateNickname: validateNickname,
     suggestNickname: suggestNickname,
@@ -598,7 +587,13 @@
     submitProgress: submitProgress,
     fetchLeaderboard: fetchLeaderboard,
     fetchMyRank: fetchMyRank,
-    deleteProfile: deleteProfile,
-    debugLeaderboard: debugLeaderboard
+    deleteProfile: deleteProfile
   };
+  try {
+    Object.defineProperty(root, '__quiverAuth', {
+      value: api, configurable: true, enumerable: false, writable: false
+    });
+  } catch (e) {
+    root.__quiverAuth = api;
+  }
 })(window);
